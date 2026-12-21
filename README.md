@@ -1,8 +1,9 @@
 # DVR Compression for Jellyfin
 
-Version 0.2.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Milestone 2 is dry-run only.**
-Enabling compression writes real HEVC staging copies and consumes extra disk space.
-The plugin never replaces or deletes originals, even with **Replace originals** checked.
+Version 0.3.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
+Enabling compression writes real HEVC copies and consumes extra disk space.
+**Replace originals now deletes the TS** after verification and successful library import.
+If upgrading from a staging-only version, check that setting before starting the server.
 
 ## Install
 
@@ -19,7 +20,8 @@ Copy **all** `bin/Release/net9.0/*.dll` from a clean build or the artifact into 
 in Docker). This includes `Jellyfin.Plugin.DvrCompression.dll`, `Renci.SshNet.dll` and
 `BouncyCastle.Cryptography.dll`. The project filters out Jellyfin-provided dependencies.
 Restart Jellyfin. Open **Dashboard → DVR Compression** as an administrator.
-Jellyfin supplies SQLite and its configured FFmpeg/ffprobe; FFmpeg must support libx265.
+Jellyfin supplies SQLite and its configured FFmpeg/ffprobe. Use FFmpeg 7.1 with
+`lavfi`, `movie`, EIA-608 decoding and SubRip encoding, and libx265 with `-a53cc` on each encoder.
 The server needs write access to the recording directories and its data directory.
 
 ## Settings
@@ -27,7 +29,7 @@ The server needs write access to the recording directories and its data director
 | Setting | Default | Effect |
 |---|---:|---|
 | Enable compression | Off | Start discovery and dispatch one job per available worker. |
-| Replace originals | Off | Reserved for milestone 3. Leave off for dry runs. |
+| Replace originals | Off | Publish verified MKVs and remove the original TS. Leave off for dry runs. |
 | Delay | 24 h | Minimum age since the `.ts` file's last write. |
 | Recording Health timeout | 72 h | Maximum age since last write to wait for a decode scan, even for damaged media. No wait if the reports database is absent. |
 | Local fallback | 12 h | Continuous outage required before starting a local job. With no enabled workers, local-only mode starts immediately. |
@@ -38,7 +40,8 @@ Every five minutes while idle, the plugin checks completed built-in DVR timers i
 Only `.ts` files under current DVR roots with matching size and modification time across
 two scans qualify. Existing completed timers can qualify on first enable. The live API
 and session manager are checked every 15 seconds during work; playback, recording or
-disabling compression interrupts active jobs and queues them for a fresh attempt.
+disabling compression interrupts encoding and queues it for a fresh attempt. If publication
+has begun, interruption leaves the original in place and records a replacement failure.
 
 ## SSH workers
 
@@ -71,7 +74,7 @@ ignores signals. Ten minutes without advancing frames also aborts the transfer.
 The server remuxes the partial into a seekable temporary MKV with `-c copy`, verifies
 it and renames it atomically. Allow space for two compressed copies during remux.
 
-## Staging
+## Staging and captions
 
 Four 60-second `idet` samples guide progressive passthrough, double-rate deinterlacing,
 or inverse telecine. Mixed material uses double-rate deinterlacing. The profile uses
@@ -82,11 +85,42 @@ Interrupted local copies are retained as `.Example.interrupted-<id>.mkv`. A fail
 stopped job may leave a partial file. Existing staging files are never overwritten;
 inspect and clean up unused copies manually. Failed jobs are not automatically retried.
 
-The dashboard lists the latest 200 jobs, worker and progress (`GET /DvrCompression/Jobs`,
-admin only). Encoding progress is live; 100% means verified and staged.
-Details and cadence evidence are stored in `<DataPath>/dvr-compression/jobs.db`.
-Replacement, user-data transfer, library refresh, embedded broadcast
-caption extraction and Recording Health hand-off are future work. See [DESIGN.md](DESIGN.md).
+FFmpeg's local `movie` source exposes MPEG-2 A/53 side data via `[out0+subcc]`. A full
+pass catches captions that begin after the initial probe. The plugin normalizes video
+timestamps, extracts the 608 compatibility text to a temporary SRT and muxes it during
+the local stream-copy remux. An empty extraction adds no track. Verification requires
+an additional SubRip track whenever extraction succeeded. This pass also runs for SSH jobs.
+
+FFmpeg 7.1's `ccaption` decoder skips native 708 packets. `-a53cc 1` additionally asks
+libx265 to carry the A/53 data inside HEVC SEI. Native 708-only services do not become
+SRT; playback depends on client support. The probe checks for A/53 when the input
+reports captions but no text was extracted. It cannot verify every service or cue.
+
+## Replacement
+
+When enabled at job start and still enabled at publication, the plugin atomically moves
+the verified hidden file to `Example.mkv` without overwriting any existing destination.
+The original must be indexed. Jellyfin refreshes its parent and has two minutes to find
+the new item. The plugin copies each user's played state, play count, resume position,
+favorite, rating and last-played date **before** removing the original. It checks both
+files' SHA-256 fingerprints, size and modification time, library identities, DVR root,
+activity and the live setting again before deleting only `Example.ts`. It notifies
+Jellyfin's library monitor rather than using an item deletion that can remove shared
+NFO files or artwork.
+
+If those checks or the import fail, `replace_failed` records the reason. Both files
+may be present for inspection. Interrupted replacements are not retried automatically.
+Enabling replacement does not retroactively publish earlier dry runs.
+
+Recording Health sees the new MKV before the TS disappears. After deletion, the plugin
+transfers the v4 report, scans, damage, analysis job and capture references in one
+transaction. A busy, conflicting or unsupported database results in a warning and
+does not undo a successful replacement.
+
+The admin dashboard shows the latest 200 jobs, worker, progress, captions and savings
+(`GET /DvrCompression/Jobs`). Total savings (`GET /DvrCompression/SavedBytes`) are net
+bytes across all replaced jobs, excluding staged copies. The jobs, event log, fingerprints
+and cadence evidence are in `<DataPath>/dvr-compression/jobs.db`.
 
 ## Integration test
 
@@ -99,5 +133,10 @@ to build a temporary Alpine OpenSSH/FFmpeg image and run both containers on an i
 Docker network. This checks fingerprint discovery, wrong-pin rejection, authenticated
 version reporting, remote staging and the original checksum. Building the image requires
 access to Alpine packages; no SSH ports are published.
+
+`--replace` builds a real Jellyfin library, injects a synthetic CC1 pop-on caption into
+MPEG-2 picture user data and marks the recording played. It checks that the new MKV
+contains the caption text, the original is gone, the new item is played, and reported
+savings match the sizes. `--stage` and `--worker` exercise the no-caption dry-run path.
 
 License: [GPL-3.0](LICENSE).

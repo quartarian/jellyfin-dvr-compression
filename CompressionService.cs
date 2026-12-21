@@ -14,7 +14,7 @@ namespace Jellyfin.Plugin.DvrCompression;
 internal sealed class CompressionService(
     Jobs jobs, IApplicationPaths paths, ILiveTvManager liveTv, IRecordingsManager recordings,
     ISessionManager sessions, ILibraryManager library, IMediaEncoder encoder,
-    RemoteEncoder remote, ILogger<CompressionService> logger) : BackgroundService
+    RemoteEncoder remote, LibraryReplacement replacement, ILogger<CompressionService> logger) : BackgroundService
 {
     private sealed record Running(Assignment Slot, CancellationTokenSource Stop, Task<bool> Lost);
     private readonly Dictionary<Worker, (DateTimeOffset Checked, bool Online)> _health = [];
@@ -225,19 +225,26 @@ internal sealed class CompressionService(
         var partial = prefix + ".partial.mkv";
         var staged = prefix + ".compressed.mkv";
         var indexed = prefix + $".indexed-{Guid.NewGuid():N}.mkv";
-        var candidate = slot.Remote == null ? partial : indexed;
+        var srt = prefix + $".captions-{Guid.NewGuid():N}.srt";
+        var candidate = partial;
         bool localStarted = false;
+        bool verifiedStage = false;
+        bool replaceRequested = settings.ReplaceOriginals;
         jobs.Move(id, "probing", worker: slot.Name);
         try
         {
             if (!InDvrFolder(path, Roots()) || Source.Inspect(path) != source) throw new IOException("Source changed before probing");
             if (File.Exists(partial) || File.Exists(staged)) throw new IOException("Staging file already exists");
-            if (settings.ReplaceOriginals) logger.LogWarning("Replacement is milestone 3; staging only for {Path}", path);
             var runner = new LocalEncoder(encoder, Math.Clamp(settings.LocalThreads, 1, 256));
+            var fingerprint = await Replacement.Fingerprint(path, ct);
             var input = await runner.ProbeAsync(path, ct);
             var samples = await runner.Sample(path, input.Duration, ct);
             var cadence = Idet.Decide(input.FieldOrder, samples);
-            jobs.Move(id, "encoding", cadence: cadence, decision: JsonSerializer.Serialize(new { input, samples }), output: partial);
+            var extracted = await runner.ExtractCaptions(path, srt, ct);
+            var captions = extracted ? "SRT extracted" : input.ClosedCaptions ? "A/53 only" : "none";
+            jobs.Move(id, "encoding", cadence: cadence, decision: JsonSerializer.Serialize(new { input, samples, fingerprint }),
+                output: partial, captions: captions, fingerprint: fingerprint);
+            jobs.Log(id, $"{cadence}; captions: {captions}; worker: {slot.Name}");
             void Report(string line)
             {
                 if (WorkerProtocol.Progress(line, input.Duration) is int percent) jobs.Report(id, percent);
@@ -246,25 +253,35 @@ internal sealed class CompressionService(
             if (slot.Remote is { } worker)
             {
                 await remote.Encode(worker, path, partial, cadence, Report, ct);
-                try { await runner.Remux(partial, indexed, ct); }
-                finally { File.Delete(partial); }
             }
             else
             {
                 localStarted = true;
                 await runner.Encode(path, partial, cadence, Report, ct);
             }
+            if (slot.Remote != null || extracted)
+            {
+                candidate = indexed;
+                try { await runner.Remux(partial, indexed, extracted ? srt : null, ct); }
+                finally { File.Delete(partial); }
+            }
             jobs.Report(id, 99);
             jobs.Move(id, "verifying", output: candidate);
             var output = await runner.CheckOutput(candidate, ct);
-            var check = Verification.Compare(input, output);
+            var check = Verification.Compare(input, output, extracted);
             if (!check.Passed) throw new InvalidDataException(string.Join("; ", check.Reasons));
+            var outputHash = await Replacement.Fingerprint(candidate, ct);
             if (!InDvrFolder(path, Roots()) || Source.Inspect(path) != source) throw new IOException("Source changed during job");
             ct.ThrowIfCancellationRequested();
             var bytes = new FileInfo(candidate).Length;
             File.Move(candidate, staged);
-            jobs.Move(id, "staged", output: staged, bytes: bytes);
+            jobs.Move(id, "staged", output: staged, bytes: bytes, outputHash: outputHash,
+                captions: extracted ? "SRT verified" : output.ClosedCaptions ? "A/53 preserved" : "none");
+            verifiedStage = true;
             logger.LogInformation("Staged {Path} as {Output}: {Old} → {New} bytes", path, staged, source.Size, bytes);
+            if (replaceRequested)
+                await replacement.Publish(id, source, fingerprint, staged, bytes, outputHash, check,
+                    () => InDvrFolder(path, Roots()), Busy, ct);
         }
         catch (WorkerFailure ex)
         {
@@ -272,7 +289,7 @@ internal sealed class CompressionService(
             logger.LogWarning(ex, "Worker lost while processing {Path}", path);
             return true;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && !verifiedStage)
         {
             // Preserve interrupted work without reusing it or blocking the next attempt.
             string? interrupted = null;
@@ -290,12 +307,13 @@ internal sealed class CompressionService(
         }
         catch (Exception ex)
         {
-            jobs.Move(id, "failed", ex.Message);
+            if (!verifiedStage) jobs.Move(id, "failed", ex.Message);
             logger.LogError(ex, "DVR Compression failed for {Path}", path);
         }
         finally
         {
-            if (slot.Remote != null && File.Exists(indexed)) File.Delete(indexed);
+            if (File.Exists(srt)) File.Delete(srt);
+            if (File.Exists(indexed)) File.Delete(indexed);
         }
         return false;
     }

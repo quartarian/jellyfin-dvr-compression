@@ -59,23 +59,76 @@ internal sealed class Jobs(string file)
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "PRAGMA user_version";
-        if ((long)cmd.ExecuteScalar()! > 1) throw new InvalidDataException("Unsupported jobs schema");
+        var version = (long)cmd.ExecuteScalar()!;
+        if (version > 2) throw new InvalidDataException("Unsupported jobs schema");
+        cmd.CommandText = "PRAGMA journal_mode=WAL";
+        cmd.ExecuteNonQuery();
+        using var tx = db.BeginTransaction();
+        cmd.Transaction = tx;
+        if (version == 1)
+        {
+            // SQLite cannot extend the existing state CHECK in place.
+            cmd.CommandText = "ALTER TABLE jobs RENAME TO jobs_v1";
+            cmd.ExecuteNonQuery();
+        }
         cmd.CommandText = """
-            PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS jobs(
                 job_id INTEGER PRIMARY KEY, item_id TEXT, path TEXT NOT NULL,
                 size INTEGER NOT NULL, mtime INTEGER NOT NULL, recorded_end TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN
-                    ('queued','probing','encoding','verifying','staged','replaced','failed','skipped','cancelled')),
+                    ('queued','probing','encoding','verifying','staged','replacing','replaced','replace_failed','failed','skipped','cancelled')),
                 cadence TEXT, decision_json TEXT, worker TEXT, attempts INTEGER NOT NULL DEFAULT 0,
                 error TEXT, output_path TEXT, output_size INTEGER,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                captions TEXT NOT NULL DEFAULT 'unknown', fingerprint TEXT, output_hash TEXT, new_item_id TEXT,
                 UNIQUE(path,size,mtime)
             );
-            PRAGMA user_version=1;
+            CREATE TABLE IF NOT EXISTS job_events(
+                event_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, action TEXT NOT NULL,
+                source_size INTEGER, output_size INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TRIGGER IF NOT EXISTS record_transition AFTER UPDATE OF state ON jobs
+            BEGIN
+                INSERT INTO job_events(job_id,action,source_size,output_size)
+                VALUES(new.job_id,new.state || coalesce(': ' || new.error,''),new.size,new.output_size);
+            END;
+            PRAGMA user_version=2;
             """;
         cmd.ExecuteNonQuery();
+        if (version == 1)
+        {
+            cmd.CommandText = """
+                INSERT INTO jobs(job_id,item_id,path,size,mtime,recorded_end,state,cadence,decision_json,
+                    worker,attempts,error,output_path,output_size,created_at,updated_at)
+                SELECT job_id,item_id,path,size,mtime,recorded_end,state,cadence,decision_json,
+                    worker,attempts,error,output_path,output_size,created_at,updated_at FROM jobs_v1;
+                DROP TABLE jobs_v1;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public void Log(long id, string action)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO job_events(job_id,action,source_size,output_size)
+            SELECT job_id,$action,size,output_size FROM jobs WHERE job_id=$id
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$action", action);
+        cmd.ExecuteNonQuery();
+    }
+
+    public long SavedBytes()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT coalesce(sum(size-output_size),0) FROM jobs WHERE state='replaced'";
+        return (long)cmd.ExecuteScalar()!;
     }
 
     public void Recover()
@@ -84,7 +137,9 @@ internal sealed class Jobs(string file)
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             UPDATE jobs SET state='queued', error='Server restarted', updated_at=CURRENT_TIMESTAMP
-            WHERE state IN ('probing','encoding','verifying')
+            WHERE state IN ('probing','encoding','verifying');
+            UPDATE jobs SET state='replace_failed', error='Interrupted replacement; inspect both paths', updated_at=CURRENT_TIMESTAMP
+            WHERE state='replacing'
             """;
         cmd.ExecuteNonQuery();
     }
@@ -128,7 +183,8 @@ internal sealed class Jobs(string file)
     }
 
     public void Move(long id, string state, string? error = null, Cadence? cadence = null,
-        string? decision = null, string? output = null, long? bytes = null, string? worker = null)
+        string? decision = null, string? output = null, long? bytes = null, string? worker = null,
+        string? captions = null, string? fingerprint = null, string? outputHash = null, string? newItemId = null)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
@@ -136,12 +192,16 @@ internal sealed class Jobs(string file)
             UPDATE jobs SET state=$next, updated_at=CURRENT_TIMESTAMP, error=$error,
                 attempts=attempts+($next='probing'), worker=coalesce($worker,worker,'local'),
                 cadence=coalesce($cadence,cadence), decision_json=coalesce($decision,decision_json),
-                output_path=coalesce($output,output_path), output_size=$bytes
+                output_path=coalesce($output,output_path), output_size=coalesce($bytes,output_size),
+                captions=coalesce($captions,captions), fingerprint=coalesce($fingerprint,fingerprint),
+                output_hash=coalesce($hash,output_hash), new_item_id=coalesce($newItem,new_item_id)
             WHERE job_id=$id AND (
                 (state='queued' AND $next IN ('probing','skipped','cancelled')) OR
                 (state='probing' AND $next='encoding') OR
                 (state='encoding' AND $next='verifying') OR
                 (state='verifying' AND $next='staged') OR
+                (state='staged' AND $next IN ('replacing','replace_failed')) OR
+                (state='replacing' AND $next IN ('replaced','replace_failed')) OR
                 (state IN ('probing','encoding','verifying') AND $next IN ('queued','failed','cancelled'))
             )
             """;
@@ -153,6 +213,10 @@ internal sealed class Jobs(string file)
         cmd.Parameters.AddWithValue("$decision", (object?)decision ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$output", (object?)output ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$bytes", (object?)bytes ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$captions", (object?)captions ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$fingerprint", (object?)fingerprint ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$hash", (object?)outputHash ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$newItem", (object?)newItemId ?? DBNull.Value);
         if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException($"Invalid job transition: {id} → {state}");
         if (state != "verifying") _progress.TryRemove(id, out _);
     }
@@ -168,7 +232,10 @@ internal sealed class Jobs(string file)
         {
             var row = new Dictionary<string, object?>();
             for (int i = 0; i < r.FieldCount; ++i) row[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i);
-            row["progress"] = row["state"] is "staged" or "replaced" ? 100 : _progress.GetValueOrDefault((long)row["job_id"]!);
+            row["progress"] = row["state"] is "staged" or "replacing" or "replaced" or "replace_failed"
+                ? 100 : _progress.GetValueOrDefault((long)row["job_id"]!);
+            if (row["state"] is "replaced" && row["output_size"] is long bytes)
+                row["saved_bytes"] = (long)row["size"]! - bytes;
             rows.Add(row);
         }
 

@@ -13,7 +13,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
     public async Task<Probe> ProbeAsync(string path, CancellationToken ct)
     {
         var result = await Run(encoder.ProbePath, ["-v", "error", "-show_entries",
-            "format=duration:stream=codec_type,codec_name,field_order", "-of", "json", path], ct);
+            "format=duration:stream=codec_type,codec_name,field_order,closed_captions", "-of", "json", path], ct);
         using var json = JsonDocument.Parse(result.Text);
         var streams = json.RootElement.GetProperty("streams").EnumerateArray().ToArray();
         var video = streams.First(s => s.GetProperty("codec_type").GetString() == "video");
@@ -23,7 +23,10 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
             CultureInfo.InvariantCulture);
         if (!double.IsFinite(duration) || duration <= 0) throw new InvalidDataException("Missing or invalid duration");
         return new(duration, video.GetProperty("codec_name").GetString()!,
-            video.TryGetProperty("field_order", out var field) ? field.GetString() : null, audio);
+            video.TryGetProperty("field_order", out var field) ? field.GetString() : null, audio,
+            ClosedCaptions: video.TryGetProperty("closed_captions", out var cc) && cc.GetInt32() == 1,
+            Subtitles: streams.Count(s => s.GetProperty("codec_type").GetString() == "subtitle"),
+            SubRip: streams.Count(s => s.TryGetProperty("codec_name", out var codec) && codec.GetString() == "subrip"));
     }
 
     public async Task<Idet[]> Sample(string path, double duration, CancellationToken ct)
@@ -43,10 +46,27 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
     public Task Encode(string path, string output, Cadence cadence, Action<string> report, CancellationToken ct) =>
         Run(encoder.EncoderPath, EncoderArguments.Build(path, output, cadence, threads), ct, report);
 
-    public Task Remux(string input, string output, CancellationToken ct) =>
-        Run(encoder.EncoderPath, ["-nostdin", "-hide_banner", "-nostats", "-n", "-i", input,
-            "-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy",
-            "-progress", "pipe:1", "-f", "matroska", output], ct);
+    public async Task<bool> ExtractCaptions(string path, string srt, CancellationToken ct)
+    {
+        // The probe only sees the beginning of the program. Scan through late-starting
+        // captions too. The null video output gives the stall watchdog frame progress.
+        string graph = $"movie=filename={Captions.Escape(path)}:dec_threads={_count},setpts=PTS-STARTPTS[out0+subcc]";
+        await Run(encoder.EncoderPath, ["-nostdin", "-hide_banner", "-nostats", "-n", "-progress", "pipe:1",
+            "-f", "lavfi", "-i", graph, "-map", "0:v:0", "-f", "null", "-",
+            "-map", "0:s:0", "-c:s", "srt", "-f", "srt", srt], ct);
+        return new FileInfo(srt).Length > 0;
+    }
+
+    public Task Remux(string input, string output, string? srt, CancellationToken ct)
+    {
+        List<string> args = ["-nostdin", "-hide_banner", "-nostats", "-n", "-i", input];
+        if (srt != null) args.AddRange(["-f", "srt", "-i", srt]);
+        args.AddRange(["-map", "0"]);
+        if (srt != null) args.AddRange(["-map", "1:s:0"]);
+        args.AddRange(["-map_metadata", "0", "-map_chapters", "0", "-c", "copy",
+            "-progress", "pipe:1", "-f", "matroska", output]);
+        return Run(encoder.EncoderPath, args, ct);
+    }
 
     public async Task<Probe> CheckOutput(string path, CancellationToken ct)
     {

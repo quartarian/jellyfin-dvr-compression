@@ -28,7 +28,7 @@ public sealed class Plugin : BasePlugin<CompressionConfig>, IHasWebPages
     public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer) => Instance = this;
     public override string Name => "DVR Compression";
     public override Guid Id => new("2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49");
-    public override string Description => "Stage verified HEVC copies of DVR recordings locally or over SSH.";
+    public override string Description => "Compress DVR recordings locally or over SSH, with optional verified replacement.";
 
     public IEnumerable<PluginPageInfo> GetPages() =>
     [
@@ -48,6 +48,7 @@ public sealed class Registration : IPluginServiceRegistrator
             "dvr-compression", "jobs.db")));
         services.AddHostedService<CompressionService>();
         services.AddSingleton<RemoteEncoder>();
+        services.AddSingleton<LibraryReplacement>();
     }
 }
 
@@ -68,5 +69,12 @@ public sealed class CompressionController(IServiceProvider services) : Controlle
     {
         Response.Headers.CacheControl = "no-store";
         return Ok(services.GetRequiredService<Jobs>().Recent());
+    }
+
+    [HttpGet("SavedBytes")]
+    public IActionResult GetSavedBytes()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return Ok(services.GetRequiredService<Jobs>().SavedBytes());
     }
 }

@@ -71,19 +71,20 @@ internal static class EncoderArguments
         };
         if (filter != null) args.AddRange(["-vf", filter]);
         args.AddRange(["-c:v", "libx265", "-preset", "medium", "-crf", "21", "-pix_fmt", "yuv420p",
-            "-x265-params", "pools=" + count, "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
+            "-x265-params", "pools=" + count, "-a53cc", "1", "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
             "-progress", progress ?? (output == "pipe:1" ? "pipe:2" : "pipe:1"), "-f", "matroska", output]);
         return args;
     }
 }
 
-internal sealed record Probe(double Duration, string Video, string? FieldOrder, string[] Audio, long Frames = 0);
+internal sealed record Probe(double Duration, string Video, string? FieldOrder, string[] Audio, long Frames = 0,
+    bool ClosedCaptions = false, int Subtitles = 0, int SubRip = 0);
 
 internal sealed record Verification(IReadOnlyList<string> Reasons)
 {
     public bool Passed => Reasons.Count == 0;
 
-    public static Verification Compare(Probe source, Probe output)
+    public static Verification Compare(Probe source, Probe output, bool extracted = false)
     {
         var reasons = new List<string>();
         if (!double.IsFinite(source.Duration) || !double.IsFinite(output.Duration) ||
@@ -92,6 +93,10 @@ internal sealed record Verification(IReadOnlyList<string> Reasons)
             reasons.Add($"Invalid or mismatched duration: {source.Duration}s → {output.Duration}s");
         if (output.Video != "hevc") reasons.Add("Expected HEVC video");
         if (output.Frames <= 0) reasons.Add("No decoded video frames");
+        if (output.Subtitles < source.Subtitles + (extracted ? 1 : 0) ||
+            (extracted && output.SubRip <= source.SubRip)) reasons.Add("Missing subtitle or extracted caption track");
+        if (source.ClosedCaptions && !output.ClosedCaptions && !extracted)
+            reasons.Add("A/53 detected but no captions survived");
         if (source.Audio.Length != output.Audio.Length) reasons.Add("Audio stream count changed");
         else if (!source.Audio.SequenceEqual(output.Audio)) reasons.Add("Audio codecs changed");
         return new(reasons);

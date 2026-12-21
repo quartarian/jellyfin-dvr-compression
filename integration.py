@@ -17,6 +17,7 @@ parser.add_argument('image')
 parser.add_argument('package', type=Path)
 parser.add_argument('--stage', action='store_true')
 parser.add_argument('--worker', action='store_true', help='Stage using a disposable SSH worker')
+parser.add_argument('--replace', action='store_true', help='Replace a captioned recording in a real library')
 args = parser.parse_args()
 plugin_id = '2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49'
 config_route = 'Plugins/' + plugin_id + '/Configuration'
@@ -84,27 +85,80 @@ def connect_worker(config):
     config.update(Workers=[worker], LocalFallbackHours=24)
 
 
+def captioned_video(path):
+    # FFmpeg cannot author 608 text from SRT. Insert a small CC1 pop-on caption
+    # immediately before slice 1 of the corresponding MPEG-2 pictures (no B frames).
+    ffmpeg = '/usr/lib/jellyfin-ffmpeg/ffmpeg'
+    raw = subprocess.check_output(['docker', 'exec', container, ffmpeg, '-v', 'error',
+                                   '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30',
+                                   '-t', '5', '-c:v', 'mpeg2video', '-bf', '0', '-f', 'mpeg2video', '-'])
+    first_slice = b'\x00\x00\x01\x01'
+    head, *pictures = raw.split(first_slice)
+    assert len(pictures) == 150
+    pairs = {3: (0x14, 0x20), 5: (0x14, 0x60), 7: b'HI', 9: (0x14, 0x2f), 100: (0x14, 0x2c)}
+    data = bytearray(head)
+    for n, picture in enumerate(pictures):
+        if n in pairs:
+            data.extend(b'\x00\x00\x01\xb2GA94\x03\x41\xff\xfc')
+            data.extend(c if c.bit_count() % 2 else c | 0x80 for c in pairs[n])
+            data.append(0xff)
+        data.extend(first_slice + picture)
+    subprocess.run(['docker', 'exec', '-i', container, ffmpeg, '-v', 'error', '-f', 'mpegvideo', '-i', 'pipe:0',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '5', '-c:v', 'mpeg2video', '-a53cc', '1',
+                    '-c:a', 'ac3', '-f', 'mpegts', path], input=data, check=True)
+
+
+def library_item(path):
+    query = 'Items?userId=' + admin + '&recursive=true&fields=Path&enableUserData=true'
+    for attempt in range(60):
+        for item in json.loads(api(query))['Items']:
+            if item.get('Path') == path:
+                return item
+        time.sleep(1)
+    raise RuntimeError('Not indexed: ' + path)
+
+
 def stage(config):
     root = '/config/data/livetv/recordings'
-    path = root + '/Sample.ts'
+    path = root + ("/O'Brien, DVR [1].ts" if args.replace else '/Sample.ts')
     execute('mkdir', '-p', root)
-    execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
-            'testsrc2=size=320x180:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440',
-            '-t', '5', '-c:v', 'mpeg2video', '-c:a', 'ac3', '-f', 'mpegts', path)
+    if args.replace:
+        captioned_video(path)
+        api('Library/VirtualFolders?name=Recordings&collectionType=homevideos&refreshLibrary=true',
+            dict(LibraryOptions=dict(PathInfos=[dict(Path=root)])))
+        old = library_item(path)
+        api('UserPlayedItems/' + old['Id'] + '?userId=' + admin, {})
+        assert library_item(path)['UserData']['Played']
+    else:
+        execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                'testsrc2=size=320x180:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440',
+                '-t', '5', '-c:v', 'mpeg2video', '-c:a', 'ac3', '-f', 'mpegts', path)
     original = execute('sha256sum', path)
     timers = [dict(Id='test', RecordingPath=path, Status='Completed'),
               dict(Id='outside', RecordingPath='/config/data/outside.ts', Status='Completed')]
     execute('cp', path, '/config/data/outside.ts')
     execute('sh', '-c', 'printf "%s" "$1" > /config/data/livetv/timers.json', 'fixture', json.dumps(timers))
-    config.update(Enabled=True, ReplaceOriginals=True, DelayHours=0)
+    config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0)
     api(config_route, config)
-    deadline = time.monotonic() + 420
+    deadline = time.monotonic() + 510
     while time.monotonic() < deadline:
         rows = json.loads(api(jobs_route))
         if rows:
             job, = rows
-            assert job['path'] == path and job['state'] != 'failed', job
-            if job['state'] == 'staged':
+            assert job['path'] == path and job['state'] not in ('failed', 'replace_failed'), job
+            if job['state'] == 'replaced':
+                final = path[:-3] + '.mkv'
+                assert args.replace and job['output_path'] == final and job['captions'] == 'SRT verified', job
+                execute('test', '-s', final)
+                execute('test', '!', '-e', path)
+                item = library_item(final)
+                assert item['Id'] != old['Id'] and item['UserData']['Played'], item
+                assert json.loads(api('DvrCompression/SavedBytes')) == job['saved_bytes'] == job['size'] - job['output_size']
+                text = execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-i', final, '-map', '0:s:0', '-f', 'srt', '-')
+                assert 'HI' in text, text
+                return
+            if job['state'] == 'staged' and not args.replace:
+                assert job['captions'] == 'none' and json.loads(api('DvrCompression/SavedBytes')) == 0
                 assert job['worker'] == ('test-worker' if args.worker else 'local') and job['progress'] == 100, job
                 assert job['output_path'] == root + '/.Sample.compressed.mkv' and job['output_size'] > 0
                 execute('test', '-s', job['output_path'])
@@ -131,7 +185,8 @@ try:
     api('Startup/User', dict(Name='tester', Password=password))
     api('Startup/Complete', {})
     assert api(jobs_route, code=True) in ('401', '403')
-    token = json.loads(api('Users/AuthenticateByName', dict(Username='tester', Pw=password)))['AccessToken']
+    auth = json.loads(api('Users/AuthenticateByName', dict(Username='tester', Pw=password)))
+    token, admin = auth['AccessToken'], auth['User']['Id']
     assert 'DvrCompressionPage' in api('web/ConfigurationPage?name=DvrCompression')
     assert json.loads(api(jobs_route)) == []
     config = json.loads(api(config_route))
@@ -139,11 +194,12 @@ try:
     assert [config[k] for k in ('DelayHours', 'HealthTimeoutHours', 'LocalFallbackHours', 'LocalThreads')] == [24, 72, 12, 2]
     if args.worker:
         connect_worker(config)
-    if args.stage or args.worker:
+    if args.stage or args.worker or args.replace:
         stage(config)
     api('Users/New', dict(Name='viewer', Password=password))
     token = json.loads(api('Users/AuthenticateByName', dict(Username='viewer', Pw=password)))['AccessToken']
     assert api(jobs_route, code=True) == '403'
+    assert api('DvrCompression/SavedBytes', code=True) == '403'
     assert api(test_route, {}, code=True) == '403'
     print('DVR Compression integration passed')
 except Exception:

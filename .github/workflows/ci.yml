@@ -25,7 +25,7 @@ jobs:
   integration:
     strategy:
       matrix:
-        mode: ['--stage', '--worker']
+        mode: ['--stage', '--worker', '--replace']
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 15

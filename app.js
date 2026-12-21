@@ -102,15 +102,31 @@
     }
     page.querySelector("#dcAdd").addEventListener("click", () => addWorker({}));
 
+    function size(bytes) {
+        const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        let index = 0;
+        while (Math.abs(bytes) >= 1024 && index < units.length - 1) {
+            bytes /= 1024;
+            index++;
+        }
+        return bytes.toLocaleString(undefined, {maximumFractionDigits: 2}) + " " + units[index];
+    }
+
     async function refresh() {
         try {
-            const rows = await api.getJSON(api.getUrl("DvrCompression/Jobs"));
+            const [rows, saved] = await Promise.all([
+                api.getJSON(api.getUrl("DvrCompression/Jobs")),
+                api.getJSON(api.getUrl("DvrCompression/SavedBytes"))
+            ]);
+            page.querySelector("#dcSavings").textContent = "Total space saved: " + size(saved);
             const body = page.querySelector("tbody");
             body.textContent = "";
             for (const job of rows) {
                 const row = body.insertRow();
-                for (const key of ["path", "state", "worker", "progress", "cadence", "size", "output_size", "updated_at", "error"]) {
-                    row.insertCell().textContent = job[key] == null ? "" : String(job[key]) + (key === "progress" ? "%" : "");
+                for (const key of ["path", "state", "worker", "progress", "cadence", "captions", "size", "output_size", "saved_bytes", "updated_at", "error"]) {
+                    const value = job[key];
+                    const bytes = ["size", "output_size", "saved_bytes"].includes(key);
+                    row.insertCell().textContent = value == null ? "" : bytes ? size(value) : String(value) + (key === "progress" ? "%" : "");
                 }
             }
             if (!rows.length) body.insertRow().insertCell().textContent = "No jobs yet.";
