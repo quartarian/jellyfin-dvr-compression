@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.4.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
+Version 0.4.1.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.

@@ -38,30 +38,24 @@
         ]) {
             const container = document.createElement("div");
             container.className = "inputContainer";
-            const input = document.createElement("input", "emby-input");
-            input.id = prefix + key;
-            input.setAttribute("label", label);
-            input.setAttribute("aria-label", label);
-            input.type = max ? "number" : "text";
+            // Jellyfin inserts the label during upgrade. Parse only our fixed labels
+            // and generated IDs here; worker data goes through DOM properties below.
+            container.innerHTML = '<input is="emby-input" id="' + prefix + key +
+                '" label="' + label + '" aria-label="' + label + '" type="' + (max ? "number" : "text") + '">';
+            const input = container.querySelector("input");
             if (max) { input.min = 1; input.max = max; }
             input.required = key !== "HostKeySha256";
             input.value = worker[key] ?? initial ?? "";
-            container.appendChild(input);
             fields.appendChild(container);
             controls[key] = input;
         }
         panel.appendChild(fields);
         const actions = document.createElement("div");
         actions.className = "sectionTitleContainer";
-        const label = document.createElement("label");
-        const enabled = document.createElement("input", "emby-checkbox");
+        actions.innerHTML = '<label><input is="emby-checkbox" type="checkbox"><span>Enabled</span></label>';
+        const enabled = actions.querySelector("input");
         enabled.id = prefix + "Enabled";
-        enabled.type = "checkbox";
         enabled.checked = !!worker.Enabled;
-        const caption = document.createElement("span");
-        caption.textContent = "Enabled";
-        label.append(enabled, caption);
-        actions.appendChild(label);
         const message = document.createElement("p");
         message.className = "fieldDescription";
         message.setAttribute("role", "status");
