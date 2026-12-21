@@ -27,11 +27,11 @@ internal sealed class Jobs(string file)
         cmd.CommandText = """
             UPDATE jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
                 error=$reason, output_path=NULL, updated_at=CURRENT_TIMESTAMP
-            WHERE job_id=$id AND state='encoding'
+            WHERE job_id=$id AND state IN ('probing','encoding','verifying')
             """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$reason", reason);
-        if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("Job is not encoding");
+        if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("Job is not running");
         _progress.TryRemove(id, out _);
     }
 

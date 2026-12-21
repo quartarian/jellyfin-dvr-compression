@@ -82,6 +82,15 @@ public sealed class CompressionController(IServiceProvider services) : Controlle
         return Ok(await services.GetRequiredService<RemoteEncoder>().Test(worker, ct));
     }
 
+    [HttpPost("Workers/Throughput")]
+    public async Task<IActionResult> BenchmarkWorker([FromBody] Worker worker, CancellationToken ct)
+    {
+        if (Environment.GetEnvironmentVariable("DVR_COMPRESSION_BENCHMARK") != "1") return NotFound();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(3));
+        return Ok(await services.GetRequiredService<RemoteEncoder>().Benchmark(worker, timeout.Token));
+    }
+
     [HttpGet("Jobs")]
     public IActionResult GetJobs()
     {

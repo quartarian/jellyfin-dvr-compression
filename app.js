@@ -33,7 +33,8 @@
         for (const [key, label, initial, max] of [
             ["Name", "Worker name"], ["Host", "Host"], ["Port", "SSH port", 22, 65535],
             ["User", "Username"], ["PrivateKeyPath", "Key filename"], ["HostKeySha256", "Host key (SHA256:…)"],
-            ["FfmpegPath", "FFmpeg executable", "ffmpeg"], ["Threads", "Threads", 2, 256]
+            ["FfmpegPath", "FFmpeg executable", "ffmpeg"], ["Threads", "Threads per job", 2, 256],
+            ["MaxJobs", "Maximum concurrent jobs", 1, 8]
         ]) {
             const container = document.createElement("div");
             container.className = "inputContainer";
@@ -83,7 +84,7 @@
                 if (data !== JSON.stringify(read())) return;
                 fingerprint = response.Fingerprint;
                 message.textContent = [response.Reachable ? "Connected" : "Not connected",
-                    response.Version, response.Error, fingerprint].filter(Boolean).join(" · ");
+                    response.Version, response.UploadCipher, response.Error, fingerprint].filter(Boolean).join(" · ");
                 pin.hidden = !fingerprint || fingerprint === controls.HostKeySha256.value;
             } catch (error) {
                 message.textContent = "Test failed: " + error;

@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.3.3.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
+Version 0.4.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -28,7 +28,7 @@ The server needs write access to the recording directories and its data director
 
 | Setting | Default | Effect |
 |---|---:|---|
-| Enable compression | Off | Start discovery and dispatch one job per available worker. |
+| Enable compression | Off | Start discovery and dispatch one job per available slot. |
 | Replace originals | Off | Publish verified MKVs and remove the original TS. Leave off for dry runs. |
 | Compress recordings that finished after | First launch | Inclusive cutoff, shown in your local time and stored in UTC. Move it earlier to backfill. |
 | Delay | 24 h | Minimum age since the `.ts` file's last write. |
@@ -56,18 +56,20 @@ has begun, interruption leaves the original in place and records a replacement f
    and mode to exactly `0600`. Use a regular file on a Unix filesystem, not a symlink.
    Only the filename goes in plugin configuration.
 3. Choose **Add worker**, enter a unique name other than `local`, host, port (22), username,
-   key filename, executable (`ffmpeg` or an absolute path) and thread count.
+   key filename, executable (`ffmpeg` or an absolute path), threads **per job** and maximum
+   concurrent jobs (`MaxJobs`, 1–8, default 1). Two slots named `z13#1` and `z13#2` each
+   get the full thread setting. Local fallback always runs at most one job.
 4. **Test** shows the presented `SHA256:…` host key. Missing or mismatched pins stop the
    handshake before authentication. Compare with the host fingerprint from a trusted
    source, then choose **Pin this fingerprint**. Test again to confirm the FFmpeg version,
    enable the worker and save. The admin-only `POST /DvrCompression/Workers/Test` accepts
    one worker object and does not save settings.
 
-Workers are preferred in list order. A pinned connection and `ffmpeg -version` are checked
+Slots fill in worker list order. A pinned connection and `ffmpeg -version` are checked
 every five minutes while enabled. Busy workers still count as online. The outage timer
 starts at the first failed health cycle and resets on recovery or server restart.
-Worker loss deletes the transfer partial, invalidates cached health and queues a new
-attempt for the next scan. A loss on the third attempt marks the job failed.
+Worker loss cancels all its slots, deletes transfer partials, invalidates cached health and
+queues new attempts for the next scan. A loss on the third attempt marks the job failed.
 
 Probing and `idet` stay local so seeking needs no extra network transfers. SSH.NET streams
 the read-only source into FFmpeg stdin and receives Matroska on stdout, with progress on
@@ -77,6 +79,16 @@ The worker shell uses `exec` so FFmpeg is the session process. Cancellation requ
 ignores signals. Ten minutes without advancing frames also aborts the transfer.
 The server remuxes the partial into a seekable temporary MKV with `-c copy`, verifies
 it and renames it atomically. Allow space for two compressed copies during remux.
+
+SSH.NET 2026.0.1 advertises a 64 KiB receive packet and a 2,147,483,647-byte receive
+window. The peer controls upload packet/window limits; SSH.NET splits writes as needed.
+Three dedicated pumps keep the blocking channel writer, output reader and diagnostic
+reader independent. File transfers use pooled 512 KiB buffers with no per-block flush.
+AES-128-GCM and ChaCha20-Poly1305 are preferred over the default AES-CTR ordering.
+**Test** shows the negotiated upload cipher; encode logs record both directions.
+Each transfer logs byte counts, wall time, source read time, SSH write time and destination
+write time. The pumps overlap, so these durations are not additive. SSH writes include
+time waiting for the remote consumer (such as x265) to accept more input.
 
 ## Staging and captions
 
@@ -124,8 +136,9 @@ may be present for inspection. Interrupted replacements are not retried automati
 Enabling replacement does not retroactively publish earlier dry runs.
 
 Recording Health sees the new MKV before the TS disappears. After deletion, the plugin
-transfers the v4 report, scans, damage, analysis job and capture references in one
-transaction. A busy, conflicting or unsupported database results in a warning and
+transfers the report, scans, damage, analysis job and capture references in one
+transaction on schema v4 or newer after checking the required columns.
+A busy, conflicting or incompatible database results in a warning and
 does not undo a successful replacement.
 
 The admin dashboard shows the latest 200 jobs, worker, progress, captions and savings
@@ -149,6 +162,20 @@ access to Alpine packages; no SSH ports are published.
 MPEG-2 picture user data and marks the recording played. It checks that the new MKV
 contains the caption text, the original is gone, the new item is played, and reported
 savings match the sizes. `--stage` damages one AC-3 frame and checks that the warning
-is recorded without rejecting the copy. `--worker` checks that video verification runs remotely.
+is recorded without rejecting the copy. `--worker` gates two remote encodes on each
+other to verify overlap, then checks both staged outputs and remote video verification.
+
+### SSH upload benchmark
+
+```sh
+python3 integration.py jellyfin/jellyfin:10.11.6 bin/Release/net9.0 --throughput
+```
+
+Run alone to bypass the discovery delay, or combine with `--worker`. The test container
+sets `DVR_COMPRESSION_BENCHMARK=1` to enable the admin-only `POST /DvrCompression/Workers/Throughput`.
+It streams a sparse 1 GiB file through the same SSH upload pump to `wc -c`, validates the
+received count, and reports MB/s, MiB/s and negotiated ciphers. Timing excludes SSH login.
+The private Docker network measures transport capacity on the Docker host, not the actual
+NAS-to-worker LAN, recording disk, FFmpeg backpressure or simultaneous MKV download.
 
 License: [GPL-3.0](LICENSE).

@@ -69,6 +69,41 @@ public class WorkerTests
     }
 
     [Fact]
+    public void SlotsRespectWorkerOrderCapacityAndPerJobThreads()
+    {
+        var worker = new Worker { Enabled = true, Name = "z13", MaxJobs = 3, Threads = 24 };
+        var other = new Worker { Enabled = true, Name = "other" };
+        var busy = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Z13#2" };
+        var policy = new WorkerPolicy();
+        var slots = policy.Available([worker, other], _ => true, busy, DateTimeOffset.UnixEpoch, 0).ToList();
+        Assert.Equal(new[] { "z13#1", "z13#3", "other" }, slots.Select(s => s.Name));
+        Assert.All(slots.Take(2), s => Assert.Equal(24, s.Remote!.Threads));
+        Assert.Equal(1, other.MaxJobs);
+        Assert.Equal(8, (worker with { MaxJobs = 100 }).MaxJobs);
+        Assert.Equal(1, (worker with { MaxJobs = 0 }).MaxJobs);
+    }
+
+    [Fact]
+    public void FullWorkerDoesNotTriggerFallbackAndOutageOffersOnlyOneLocalSlot()
+    {
+        var worker = new Worker { Enabled = true, Name = "z13", MaxJobs = 2 };
+        var busy = new HashSet<string> { "z13#1", "z13#2" };
+        var policy = new WorkerPolicy();
+        var clock = DateTimeOffset.UnixEpoch;
+        IEnumerable<Assignment> Slots(bool online) => policy.Available([worker], _ => online, busy, clock, 1);
+        Assert.Empty(Slots(true));
+        clock = clock.AddHours(2);
+        Assert.Empty(Slots(true));
+        Assert.Empty(Slots(false));
+        busy.Clear();
+        clock = clock.AddHours(1);
+        Assert.Equal("local", Assert.Single(Slots(false)).Name);
+        busy.Add("local");
+        Assert.Empty(Slots(false));
+        Assert.Equal(new[] { "z13#1", "z13#2" }, Slots(true).Select(s => s.Name));
+    }
+
+    [Fact]
     public void WorkerLossStopsAfterThirdAttempt()
     {
         var dir = Directory.CreateTempSubdirectory();
@@ -81,9 +116,13 @@ public class WorkerTests
             {
                 var job = Assert.Single(jobs.Pending());
                 Assert.True(jobs.TryClaim(job.Id, "remote", DateTime.MinValue));
-                jobs.Move(job.Id, "encoding");
-                jobs.Report(job.Id, 35);
-                Assert.Equal(35, Assert.Single(jobs.Recent())["progress"]);
+                if (attempt > 1)
+                {
+                    jobs.Move(job.Id, "encoding");
+                    jobs.Report(job.Id, 35);
+                    Assert.Equal(35, Assert.Single(jobs.Recent())["progress"]);
+                }
+                if (attempt == 3) jobs.Move(job.Id, "verifying");
                 jobs.WorkerLost(job.Id, "Connection lost");
             }
             Assert.Empty(jobs.Pending());

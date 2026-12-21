@@ -4,6 +4,18 @@ namespace Jellyfin.Plugin.DvrCompression;
 
 internal static class HealthHandoff
 {
+    private static void RequireColumns(SqliteCommand cmd, string table, params string[] required)
+    {
+        // Table names come only from the fixed transfer contract below.
+        cmd.CommandText = $"PRAGMA table_info('{table}')";
+        using var reader = cmd.ExecuteReader();
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read()) columns.Add(reader.GetString(1));
+        if (columns.Count == 0) throw new InvalidDataException($"Recording Health is missing table {table}");
+        foreach (var column in required)
+            if (!columns.Contains(column)) throw new InvalidDataException($"Recording Health is missing column {table}.{column}");
+    }
+
     public static void Transfer(SqliteConnection db, string oldId, string oldPath,
         string newId, string newPath, long size)
     {
@@ -11,7 +23,13 @@ internal static class HealthHandoff
         using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "PRAGMA user_version";
-        if ((long)cmd.ExecuteScalar()! != 4) throw new InvalidDataException("Expected Recording Health schema v4");
+        var version = (long)cmd.ExecuteScalar()!;
+        if (version < 4) throw new InvalidDataException($"Recording Health schema v{version} predates required v4");
+        RequireColumns(cmd, "recordings", "item_id", "path", "size", "recorded_at", "date_source");
+        RequireColumns(cmd, "scans", "item_id");
+        RequireColumns(cmd, "damage", "item_id");
+        RequireColumns(cmd, "jobs", "item_id", "path", "size", "updated_at");
+        RequireColumns(cmd, "captures", "item_id", "path", "size");
         cmd.Parameters.AddWithValue("$old", oldId);
         cmd.Parameters.AddWithValue("$new", newId);
         cmd.Parameters.AddWithValue("$path", oldPath);

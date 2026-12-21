@@ -12,6 +12,12 @@ public sealed record Worker
     public string HostKeySha256 { get; set; } = "";
     public string FfmpegPath { get; set; } = "ffmpeg";
     public int Threads { get; set; } = 2;
+    private int _maxJobs = 1;
+    public int MaxJobs
+    {
+        get => _maxJobs;
+        set => _maxJobs = Math.Clamp(value, 1, 8);
+    }
     public bool Enabled { get; set; }
 }
 
@@ -45,9 +51,9 @@ internal static class WorkerProtocol
     }
 }
 
-internal sealed record Assignment(Worker? Remote)
+internal sealed record Assignment(Worker? Remote, int Number = 1)
 {
-    public string Name => Remote?.Name ?? "local";
+    public string Name => Remote == null ? "local" : Remote.MaxJobs == 1 ? Remote.Name : $"{Remote.Name}#{Number}";
 }
 
 internal sealed class WorkerPolicy
@@ -66,7 +72,9 @@ internal sealed class WorkerPolicy
 
         // Saturated workers are still reachable: don't start a local encode just because they're busy.
         if (online.Count > 0)
-            return online.Where(w => !busy.Contains(w.Name)).Select(w => new Assignment(w));
+            return online.SelectMany(w => Enumerable.Range(1, w.MaxJobs).Select(n => new Assignment(w, n)))
+                .DistinctBy(slot => slot.Name, StringComparer.OrdinalIgnoreCase)
+                .Where(slot => !busy.Contains(slot.Name));
         if (!busy.Contains("local") && (enabled.Count == 0 ||
             (now - _offlineSince!.Value).TotalHours >= Math.Max(0, fallbackHours)))
             return [new Assignment(null)];

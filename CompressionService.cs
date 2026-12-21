@@ -16,7 +16,7 @@ internal sealed class CompressionService(
     ISessionManager sessions, ILibraryManager library, IMediaEncoder encoder,
     RemoteEncoder remote, LibraryReplacement replacement, ILogger<CompressionService> logger) : BackgroundService
 {
-    private sealed record Running(Assignment Slot, CancellationTokenSource Stop, Task<bool> Lost);
+    private sealed record Running(Assignment Slot, CancellationTokenSource Stop, Task Work);
     private readonly Dictionary<Worker, (DateTimeOffset Checked, bool Online)> _health = [];
     private readonly WorkerPolicy _policy = new();
     private HashSet<Source> _previous = [];
@@ -40,18 +40,27 @@ internal sealed class CompressionService(
         var nextScan = DateTime.MinValue;
         using var tick = new PeriodicTimer(TimeSpan.FromSeconds(15));
         var running = new Dictionary<string, Running>(StringComparer.OrdinalIgnoreCase);
+        // Each worker's current slots share a loss signal, independent of administrative stops.
+        var outages = new Dictionary<Worker, CancellationTokenSource>();
         try
         {
             do
             {
                 try
                 {
-                    foreach (var item in running.Values.Where(r => r.Lost.IsCompleted).ToArray())
+                    foreach (var item in running.Values.Where(r => r.Work.IsCompleted).ToArray())
                     {
                         running.Remove(item.Slot.Name);
                         item.Stop.Dispose();
-                        if (await item.Lost && item.Slot.Remote is { } failed)
-                            _health[failed] = (DateTimeOffset.UtcNow, false);
+                        await item.Work;
+                    }
+                    foreach (var (worker, loss) in outages.ToArray())
+                    {
+                        if (loss.IsCancellationRequested && _health.TryGetValue(worker, out var health) && health.Online)
+                            _health[worker] = (DateTimeOffset.UtcNow, false);
+                        if (running.Values.Any(item => item.Slot.Remote == worker)) continue;
+                        outages.Remove(worker);
+                        loss.Dispose();
                     }
 
                     if (Config is not { Enabled: true } settings)
@@ -68,7 +77,10 @@ internal sealed class CompressionService(
                     foreach (var item in running.Values)
                         if (item.Slot.Remote is { } assigned && !workers.Contains(assigned)) item.Stop.Cancel();
                     await CheckWorkers(workers, stoppingToken);
-                    var slots = _policy.Available(workers, w => _health[w].Online,
+                    foreach (var (worker, loss) in outages)
+                        if (_health.TryGetValue(worker, out var health) && !health.Online) await loss.CancelAsync();
+                    var slots = _policy.Available(workers, w => _health[w].Online &&
+                        !(outages.TryGetValue(w, out var loss) && loss.IsCancellationRequested),
                         running.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase), DateTimeOffset.UtcNow,
                         settings.LocalFallbackHours);
                     bool scan = DateTime.UtcNow >= nextScan;
@@ -88,13 +100,20 @@ internal sealed class CompressionService(
 
                     foreach (var slot in slots)
                     {
+                        CancellationTokenSource? outage = null;
+                        if (slot.Remote is { } remoteWorker)
+                        {
+                            if (!outages.TryGetValue(remoteWorker, out outage))
+                                outages[remoteWorker] = outage = new CancellationTokenSource();
+                            if (outage.IsCancellationRequested) continue;
+                        }
                         while (_eligible.TryDequeue(out var job))
                         {
                             if (Config is not { Enabled: true, CompressRecordedAfter: { } cutoff } current) break;
                             if (!jobs.TryClaim(job.Id, slot.Name, cutoff)) continue;
-                            var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                            var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, outage?.Token ?? default);
                             running.Add(slot.Name, new(slot, stop,
-                                ProcessJob(job.Id, job.Source, current, slot, stop.Token)));
+                                ProcessJob(job.Id, job.Source, current, slot, outage, stop.Token)));
                             break;
                         }
                     }
@@ -110,8 +129,12 @@ internal sealed class CompressionService(
         finally
         {
             foreach (var item in running.Values) item.Stop.Cancel();
-            try { await Task.WhenAll(running.Values.Select(r => r.Lost)); }
-            finally { foreach (var item in running.Values) item.Stop.Dispose(); }
+            try { await Task.WhenAll(running.Values.Select(r => r.Work)); }
+            finally
+            {
+                foreach (var item in running.Values) item.Stop.Dispose();
+                foreach (var loss in outages.Values) loss.Dispose();
+            }
         }
     }
 
@@ -265,8 +288,8 @@ internal sealed class CompressionService(
         }
     }
 
-    // True signals a lost worker so the scheduler can invalidate its cached health.
-    private async Task<bool> ProcessJob(long id, Source source, CompressionConfig settings, Assignment slot, CancellationToken ct)
+    private async Task ProcessJob(long id, Source source, CompressionConfig settings, Assignment slot,
+        CancellationTokenSource? outage, CancellationToken ct)
     {
         var path = source.Path;
         var prefix = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileNameWithoutExtension(path));
@@ -339,12 +362,17 @@ internal sealed class CompressionService(
         }
         catch (WorkerFailure ex)
         {
+            await outage!.CancelAsync();
             jobs.WorkerLost(id, ex.Message);
             logger.LogWarning(ex, "Worker lost while processing {Path}", path);
-            return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested && !verifiedStage)
         {
+            if (outage?.IsCancellationRequested == true)
+            {
+                jobs.WorkerLost(id, $"Worker unavailable: {slot.Remote!.Name}");
+                return;
+            }
             // Preserve interrupted work without reusing it or blocking the next attempt.
             string? interrupted = null;
             if (localStarted && File.Exists(partial))
@@ -354,7 +382,7 @@ internal sealed class CompressionService(
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     jobs.Move(id, "failed", "Could not preserve interrupted output: " + ex.Message);
-                    return false;
+                    return;
                 }
             }
             jobs.Move(id, "queued", "Interrupted; waiting for idle server", output: interrupted);
@@ -369,6 +397,5 @@ internal sealed class CompressionService(
             if (File.Exists(srt)) File.Delete(srt);
             if (File.Exists(indexed)) File.Delete(indexed);
         }
-        return false;
     }
 }

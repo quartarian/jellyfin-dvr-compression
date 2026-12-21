@@ -71,11 +71,15 @@ public class ReplacementTests
         return db;
     }
 
-    [Fact]
-    public void HealthFollowsNewItemWithoutCascadingEvidenceAway()
+    [Theory]
+    [InlineData(4)]
+    [InlineData(5)]
+    public void HealthFollowsNewItemWithoutCascadingEvidenceAway(int version)
     {
         using var db = Health();
+        Sql(db, $"PRAGMA user_version={version}");
         HealthHandoff.Transfer(db, "old", "a.ts", "new", "a.mkv", 42);
+        Assert.Equal((long)version, Sql(db, "PRAGMA user_version"));
         Assert.Null(Sql(db, "PRAGMA foreign_key_check"));
         Assert.Equal(1L, Sql(db, "PRAGMA foreign_keys"));
         Assert.Equal(1L, Sql(db, "SELECT count(*) FROM recordings"));
@@ -98,13 +102,19 @@ public class ReplacementTests
         Assert.Equal("old", Sql(db, "SELECT item_id FROM damage"));
     }
 
-    [Fact]
-    public void UnexpectedHealthVersionIsNotModified()
+    [Theory]
+    [InlineData("PRAGMA user_version=3", "v3")]
+    [InlineData("ALTER TABLE jobs RENAME COLUMN updated_at TO modified_at", "jobs.updated_at")]
+    [InlineData("DROP TABLE damage", "table damage")]
+    public void IncompatibleHealthSchemaIsNotModified(string change, string reason)
     {
         using var db = Health();
         Sql(db, "PRAGMA user_version=5");
-        Assert.Throws<InvalidDataException>(() => HealthHandoff.Transfer(db, "old", "a.ts", "new", "a.mkv", 42));
+        Sql(db, change);
+        var error = Assert.Throws<InvalidDataException>(() => HealthHandoff.Transfer(db, "old", "a.ts", "new", "a.mkv", 42));
+        Assert.Contains(reason, error.Message);
         Assert.Equal("a.ts", Sql(db, "SELECT path FROM recordings"));
+        Assert.Equal("old", Sql(db, "SELECT item_id FROM captures"));
     }
 
     [Fact]

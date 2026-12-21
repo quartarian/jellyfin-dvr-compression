@@ -16,15 +16,18 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('image')
 parser.add_argument('package', type=Path)
 parser.add_argument('--stage', action='store_true')
-parser.add_argument('--worker', action='store_true', help='Stage using a disposable SSH worker')
+parser.add_argument('--worker', action='store_true', help='Stage two recordings concurrently on a disposable SSH worker')
+parser.add_argument('--throughput', action='store_true', help='Benchmark a 1 GiB plugin upload to the test sshd')
 parser.add_argument('--replace', action='store_true', help='Replace a captioned recording in a real library')
 args = parser.parse_args()
 plugin_id = '2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49'
 config_route = 'Plugins/' + plugin_id + '/Configuration'
 jobs_route = 'DvrCompression/Jobs'
 test_route = 'DvrCompression/Workers/Test'
+benchmark_route = 'DvrCompression/Workers/Throughput'
+parallel = args.worker and not args.replace
 network = 'none'
-if args.worker:
+if args.worker or args.throughput:
     network = 'dvr-' + secrets.token_hex(6)
     image = network + '-sshd'
     subprocess.run(['docker', 'build', '-t', image, '-'], text=True, check=True, input="""
@@ -40,7 +43,28 @@ CMD ["sh","-ec","ssh-keygen -A; exec /usr/sbin/sshd -D -e -o PasswordAuthenticat
     docker('exec', worker_id, 'sh', '-ec',
            'mkdir -m 700 /home/encode/.ssh; ssh-keygen -q -t ed25519 -N "" -f /tmp/test_key; '
            'mv /tmp/test_key.pub /home/encode/.ssh/authorized_keys; chown -R encode:encode /home/encode/.ssh')
+    if parallel:
+        # A five-second sample can finish between dashboard polls. Require the two
+        # encode sessions to overlap on the worker itself, before running FFmpeg.
+        wrapper = """#!/bin/sh
+case " $* " in
+  *" libx265 "*)
+    if mkdir /tmp/encode-first 2>/dev/null; then
+        for i in $(seq 1 60); do
+            test -e /tmp/encode-second && break
+            sleep 1
+        done
+        test -e /tmp/encode-second || exit 42
+    else
+        touch /tmp/encode-second
+    fi ;;
+esac
+exec /usr/bin/ffmpeg "$@"
+"""
+        docker('exec', worker_id, 'sh', '-ec',
+               'printf "%s" "$1" > /tmp/test-ffmpeg; chmod 755 /tmp/test-ffmpeg', 'fixture', wrapper)
 container = docker('run', '-d', '--rm', '--network', network,
+                   '-e', 'DVR_COMPRESSION_BENCHMARK=' + ('1' if args.throughput else '0'),
                    '-v', f'{args.package.resolve()}:/package:ro', '--tmpfs', '/cache', '--tmpfs', '/config/data',
                    '--entrypoint', '/bin/sh', args.image, '-c',
                    'mkdir -p /config/plugins/DvrCompression && '
@@ -58,7 +82,8 @@ def api(route, payload=None, code=False):
     opts = ['-o', '/dev/null', '-w', '%{http_code}'] if code else ['-f']
     if payload is not None:
         opts.extend(['-H', 'Content-Type: application/json', '-d', json.dumps(payload)])
-    return execute('curl', '-s', '--max-time', '30', '-H', 'Authorization: ' + auth, *opts,
+    return execute('curl', '-s', '--max-time', '190' if route == benchmark_route else '30',
+                   '-H', 'Authorization: ' + auth, *opts,
                    'http://127.0.0.1:8096/' + route)
 
 
@@ -67,7 +92,8 @@ def connect_worker(config):
     subprocess.run(['docker', 'exec', '-i', container, 'sh', '-ec',
                     'umask 077; cat > /config/data/dvr-compression/test_key'], input=key, check=True)
     worker = dict(Name='test-worker', Host='worker', Port=22, User='encode', PrivateKeyPath='test_key',
-                  HostKeySha256='', FfmpegPath='/usr/bin/ffmpeg', Threads=2, Enabled=True)
+                  HostKeySha256='', FfmpegPath='/tmp/test-ffmpeg' if parallel else '/usr/bin/ffmpeg',
+                  Threads=2, MaxJobs=2 if parallel else 1, Enabled=True)
     key_path = '/config/data/dvr-compression/test_key'
     execute('chmod', '0644', key_path)
     unsafe = json.loads(api(test_route, worker))
@@ -82,7 +108,15 @@ def connect_worker(config):
     worker['HostKeySha256'] = offered['Fingerprint']
     connected = json.loads(api(test_route, worker))
     assert connected['Reachable'] and connected['Version'].startswith('ffmpeg version'), connected
-    config.update(Workers=[worker], LocalFallbackHours=24)
+    assert connected['UploadCipher'] == 'aes128-gcm@openssh.com', connected
+    if args.throughput:
+        result = json.loads(api(benchmark_route, worker))
+        assert result['Bytes'] == 1 << 30 and result['Seconds'] > 0, result
+        rate = result['Bytes'] / result['Seconds']
+        print(f"SSH.NET 1 GiB upload in {result['Seconds']:.2f}s: {rate/1e6:.1f} MB/s "
+              f"({rate/2**20:.1f} MiB/s); up={result['UploadCipher']}, down={result['DownloadCipher']}")
+    if args.worker:
+        config.update(Workers=[worker], LocalFallbackHours=24)
 
 
 def captioned_video(path):
@@ -163,12 +197,17 @@ def stage(config):
                 '-streamid', '1:257', '-f', 'mpegts', path)
         if args.stage:
             damage_ac3(path)
-    original = execute('sha256sum', path)
+    originals = {path: execute('sha256sum', path)}
     historical = root + '/Historical.ts'
     execute('cp', path, historical)  # Recent mtime must not override an older timer end.
     timers = [dict(Id='historical', RecordingPath=historical, Status='Completed', EndDate='2020-12-31T23:59:59Z'),
               dict(Id='test', RecordingPath=path, Status='Completed', EndDate='2021-01-01T00:00:00Z'),
               dict(Id='outside', RecordingPath='/config/data/outside.ts', Status='Completed')]
+    if parallel:
+        second = root + '/Second.ts'
+        execute('cp', path, second)
+        originals[second] = execute('sha256sum', second)
+        timers.append(dict(Id='second', RecordingPath=second, Status='Completed', EndDate='2021-01-01T00:00:00Z'))
     execute('cp', path, '/config/data/outside.ts')
     execute('sh', '-c', 'printf "%s" "$1" > /config/data/livetv/timers.json', 'fixture', json.dumps(timers))
     config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0, CompressRecordedAfter='2021-01-01T00:00:00Z')
@@ -177,10 +216,9 @@ def stage(config):
     while time.monotonic() < deadline:
         rows = json.loads(api(jobs_route))
         assert all(row['path'] != historical for row in rows), rows
-        if rows:
-            job, = rows
+        for job in rows:
             assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job
-            assert job['path'] == path and job['state'] not in ('failed', 'replace_failed'), job
+            assert job['path'] in originals and job['state'] not in ('failed', 'replace_failed'), job
             if job['state'] == 'replaced':
                 final = path[:-3] + '.mkv'
                 assert args.replace and job['output_path'] == final and job['captions'] == 'SRT verified', job
@@ -200,12 +238,19 @@ def stage(config):
                     assert decision['audioDecodeWarnings'] > 0, decision
                     assert decision['outputTracks'][0]['Codec'] == 'ac3' and decision['outputTracks'][0]['Packets'] > 0
                 assert job['captions'] == 'none' and json.loads(api('DvrCompression/SavedBytes')) == 0
-                assert job['worker'] == ('test-worker' if args.worker else 'local') and job['progress'] == 100, job
-                assert job['output_path'] == root + '/.Sample.compressed.mkv' and job['output_size'] > 0
+                stem = root + '/.' + Path(job['path']).stem
+                assert job['progress'] == 100 and job['attempts'] == 1, job
+                assert job['output_path'] == stem + '.compressed.mkv' and job['output_size'] > 0
                 execute('test', '-s', job['output_path'])
-                execute('test', '!', '-e', root + '/.Sample.partial.mkv')
-                assert original == execute('sha256sum', path)
-                return
+                execute('test', '!', '-e', stem + '.partial.mkv')
+                assert originals[job['path']] == execute('sha256sum', job['path'])
+        if not args.replace and len(rows) == len(originals) and all(j['state'] == 'staged' for j in rows):
+            assert {j['path'] for j in rows} == set(originals)
+            expected = {'test-worker#1', 'test-worker#2'} if parallel else {'local'}
+            assert {j['worker'] for j in rows} == expected, rows
+            if parallel:
+                docker('exec', worker_id, 'sh', '-ec', 'test -e /tmp/encode-second')
+            return
         time.sleep(5)
     raise RuntimeError('No staged recording: ' + str(rows))
 
@@ -234,7 +279,7 @@ try:
     assert not config['Enabled'] and not config['ReplaceOriginals']
     assert config['CompressRecordedAfter']
     assert [config[k] for k in ('DelayHours', 'HealthTimeoutHours', 'LocalFallbackHours', 'LocalThreads')] == [24, 72, 12, 2]
-    if args.worker:
+    if args.worker or args.throughput:
         connect_worker(config)
     if args.stage or args.worker or args.replace:
         stage(config)
@@ -245,6 +290,7 @@ try:
         assert api(jobs_route + '/1/' + action, {}, code=True) == '403'
     assert api('DvrCompression/SavedBytes', code=True) == '403'
     assert api(test_route, {}, code=True) == '403'
+    assert api(benchmark_route, {}, code=True) == '403'
     print('DVR Compression integration passed')
 except Exception:
     print(docker('logs', '--tail', '50', container))
