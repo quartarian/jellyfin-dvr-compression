@@ -20,9 +20,12 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: DvrCompression
-          path: bin/Release/net9.0/Jellyfin.Plugin.DvrCompression.dll
+          path: bin/Release/net9.0/*.dll
           if-no-files-found: error
   integration:
+    strategy:
+      matrix:
+        mode: ['--stage', '--worker']
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 15
@@ -32,4 +35,4 @@ jobs:
         with:
           name: DvrCompression
           path: package
-      - run: python3 integration.py jellyfin/jellyfin:10.11.6 package --stage
+      - run: python3 integration.py jellyfin/jellyfin:10.11.6 package ${{ matrix.mode }}

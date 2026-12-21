@@ -4,10 +4,103 @@
     const api = window.ApiClient;
     const id = "2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49";
     const form = page.querySelector("form");
-    const save = form.querySelector("button");
+    const save = form.querySelector("button[type=submit]");
     const inputs = form.querySelectorAll("input[name]");
     const status = page.querySelector("[role=status]");
-    let config;
+    const list = page.querySelector("#dcWorkers");
+    const editors = new Map();
+    let config, timer;
+    let serial = 0;
+
+    function button(parent, text, action) {
+        const node = document.createElement("button", "emby-button");
+        node.type = "button";
+        node.classList.add("raised");
+        node.textContent = text;
+        node.addEventListener("click", action);
+        parent.appendChild(node);
+        return node;
+    }
+
+    function addWorker(worker) {
+        const panel = document.createElement("div");
+        panel.className = "worker paperList";
+        const fields = document.createElement("div");
+        fields.className = "fields";
+        const controls = {};
+        const prefix = "dcWorker" + (++serial);
+        for (const [key, label, initial, max] of [
+            ["Name", "Worker name"], ["Host", "Host"], ["Port", "SSH port", 22, 65535],
+            ["User", "Username"], ["PrivateKeyPath", "Key filename"], ["HostKeySha256", "Host key (SHA256:…)"],
+            ["FfmpegPath", "FFmpeg executable", "ffmpeg"], ["Threads", "Threads", 2, 256]
+        ]) {
+            const container = document.createElement("div");
+            container.className = "inputContainer";
+            const input = document.createElement("input", "emby-input");
+            input.id = prefix + key;
+            input.setAttribute("label", label);
+            input.setAttribute("aria-label", label);
+            input.type = max ? "number" : "text";
+            if (max) { input.min = 1; input.max = max; }
+            input.required = key !== "HostKeySha256";
+            input.value = worker[key] ?? initial ?? "";
+            container.appendChild(input);
+            fields.appendChild(container);
+            controls[key] = input;
+        }
+        panel.appendChild(fields);
+        const actions = document.createElement("div");
+        actions.className = "sectionTitleContainer";
+        const label = document.createElement("label");
+        const enabled = document.createElement("input", "emby-checkbox");
+        enabled.id = prefix + "Enabled";
+        enabled.type = "checkbox";
+        enabled.checked = !!worker.Enabled;
+        const caption = document.createElement("span");
+        caption.textContent = "Enabled";
+        label.append(enabled, caption);
+        actions.appendChild(label);
+        const message = document.createElement("p");
+        message.className = "fieldDescription";
+        message.setAttribute("role", "status");
+        function read() {
+            const result = {Enabled: enabled.checked};
+            for (const [key, input] of Object.entries(controls)) {
+                result[key] = input.type === "number" ? input.valueAsNumber : input.value.trim();
+            }
+            return result;
+        }
+        let fingerprint;
+        const test = button(actions, "Test", async () => {
+            test.disabled = true;
+            pin.hidden = true;
+            message.textContent = "Testing…";
+            const data = JSON.stringify(read());
+            try {
+                const response = await api.ajax({type: "POST", url: api.getUrl("DvrCompression/Workers/Test"),
+                    dataType: "json", contentType: "application/json", data: data});
+                if (data !== JSON.stringify(read())) return;
+                fingerprint = response.Fingerprint;
+                message.textContent = [response.Reachable ? "Connected" : "Not connected",
+                    response.Version, response.Error, fingerprint].filter(Boolean).join(" · ");
+                pin.hidden = !fingerprint || fingerprint === controls.HostKeySha256.value;
+            } catch (error) {
+                message.textContent = "Test failed: " + error;
+            } finally { test.disabled = false; }
+        });
+        const pin = button(actions, "Pin this fingerprint", () => {
+            controls.HostKeySha256.value = fingerprint;
+            pin.hidden = true;
+            message.textContent = "Fingerprint selected. Test again, then save.";
+        });
+        pin.hidden = true;
+        panel.addEventListener("input", () => { pin.hidden = true; message.textContent = ""; });
+        button(actions, "Remove", () => { editors.delete(panel); panel.remove(); });
+        panel.append(actions, message);
+        list.appendChild(panel);
+        editors.set(panel, read);
+    }
+    page.querySelector("#dcAdd").addEventListener("click", () => addWorker({}));
 
     async function refresh() {
         try {
@@ -16,8 +109,8 @@
             body.textContent = "";
             for (const job of rows) {
                 const row = body.insertRow();
-                for (const key of ["path", "state", "cadence", "size", "output_size", "updated_at", "error"]) {
-                    row.insertCell().textContent = job[key] == null ? "" : String(job[key]);
+                for (const key of ["path", "state", "worker", "progress", "cadence", "size", "output_size", "updated_at", "error"]) {
+                    row.insertCell().textContent = job[key] == null ? "" : String(job[key]) + (key === "progress" ? "%" : "");
                 }
             }
             if (!rows.length) body.insertRow().insertCell().textContent = "No jobs yet.";
@@ -27,9 +120,14 @@
     }
 
     page.addEventListener("pageshow", async () => {
+        clearInterval(timer);
+        timer = setInterval(refresh, 15000);
         save.disabled = true;
         try {
             config = await api.getPluginConfiguration(id);
+            list.textContent = "";
+            editors.clear();
+            for (const worker of config.Workers || []) addWorker(worker);
             for (const input of inputs) {
                 if (input.type === "checkbox") input.checked = config[input.name];
                 else input.value = config[input.name];
@@ -40,10 +138,19 @@
         }
         await refresh();
     });
+    page.addEventListener("pagehide", () => clearInterval(timer));
     form.addEventListener("submit", async event => {
         event.preventDefault();
         save.disabled = true;
         try {
+            config.Workers = Array.from(editors.values(), read => read());
+            const names = new Set(["local"]);
+            for (const worker of config.Workers) {
+                const name = worker.Name.toLowerCase();
+                if (!name || names.has(name)) throw new Error("Use unique worker names other than local.");
+                if (worker.Enabled && !worker.HostKeySha256) throw new Error("Pin each enabled worker's fingerprint.");
+                names.add(name);
+            }
             for (const input of inputs) {
                 config[input.name] = input.type === "checkbox" ? input.checked : input.valueAsNumber;
             }

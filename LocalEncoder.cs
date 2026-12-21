@@ -40,8 +40,13 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         return samples;
     }
 
-    public Task Encode(string path, string output, Cadence cadence, CancellationToken ct) =>
-        Run(encoder.EncoderPath, EncoderArguments.Build(path, output, cadence, threads), ct);
+    public Task Encode(string path, string output, Cadence cadence, Action<string> report, CancellationToken ct) =>
+        Run(encoder.EncoderPath, EncoderArguments.Build(path, output, cadence, threads), ct, report);
+
+    public Task Remux(string input, string output, CancellationToken ct) =>
+        Run(encoder.EncoderPath, ["-nostdin", "-hide_banner", "-nostats", "-n", "-i", input,
+            "-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy",
+            "-progress", "pipe:1", "-f", "matroska", output], ct);
 
     public async Task<Probe> CheckOutput(string path, CancellationToken ct)
     {
@@ -54,7 +59,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
     }
 
     private static async Task<(string Text, string Log, long Frames)> Run(
-        string executable, IEnumerable<string> arguments, CancellationToken ct)
+        string executable, IEnumerable<string> arguments, CancellationToken ct, Action<string>? report = null)
     {
         ct.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(executable)
@@ -74,6 +79,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
             var tail = new StringBuilder();
             while (await reader.ReadLineAsync() is { } line)
             {
+                if (stdout) report?.Invoke(line);
                 // FFmpeg repeats progress reports even when stuck on the same frame.
                 if (stdout && line.StartsWith("frame=", StringComparison.Ordinal) &&
                     long.TryParse(line.AsSpan(6), out var frame) && frame > frames)

@@ -18,6 +18,7 @@ public sealed class CompressionConfig : BasePluginConfiguration
     public int HealthTimeoutHours { get; set; } = 72;
     public int LocalFallbackHours { get; set; } = 12;
     public int LocalThreads { get; set; } = 2;
+    public List<Worker> Workers { get; set; } = [];
 }
 
 public sealed class Plugin : BasePlugin<CompressionConfig>, IHasWebPages
@@ -27,7 +28,7 @@ public sealed class Plugin : BasePlugin<CompressionConfig>, IHasWebPages
     public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer) => Instance = this;
     public override string Name => "DVR Compression";
     public override Guid Id => new("2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49");
-    public override string Description => "Encode and verify local HEVC staging copies of DVR recordings.";
+    public override string Description => "Stage verified HEVC copies of DVR recordings locally or over SSH.";
 
     public IEnumerable<PluginPageInfo> GetPages() =>
     [
@@ -46,6 +47,7 @@ public sealed class Registration : IPluginServiceRegistrator
         services.AddSingleton(sp => new Jobs(Path.Combine(sp.GetRequiredService<IApplicationPaths>().DataPath,
             "dvr-compression", "jobs.db")));
         services.AddHostedService<CompressionService>();
+        services.AddSingleton<RemoteEncoder>();
     }
 }
 
@@ -54,6 +56,13 @@ public sealed class Registration : IPluginServiceRegistrator
 [Authorize(Policy = "RequiresElevation")]
 public sealed class CompressionController(IServiceProvider services) : ControllerBase
 {
+    [HttpPost("Workers/Test")]
+    public async Task<IActionResult> TestWorker([FromBody] Worker worker, CancellationToken ct)
+    {
+        Response.Headers.CacheControl = "no-store";
+        return Ok(await services.GetRequiredService<RemoteEncoder>().Test(worker, ct));
+    }
+
     [HttpGet("Jobs")]
     public IActionResult GetJobs()
     {

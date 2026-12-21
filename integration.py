@@ -1,5 +1,6 @@
 """Exercise a disposable offline Jellyfin, optionally including the real five-minute stability gate."""
 import argparse
+import atexit
 import json
 from pathlib import Path
 import secrets
@@ -15,15 +16,34 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('image')
 parser.add_argument('package', type=Path)
 parser.add_argument('--stage', action='store_true')
+parser.add_argument('--worker', action='store_true', help='Stage using a disposable SSH worker')
 args = parser.parse_args()
 plugin_id = '2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49'
 config_route = 'Plugins/' + plugin_id + '/Configuration'
 jobs_route = 'DvrCompression/Jobs'
-container = docker('run', '-d', '--rm', '--network', 'none',
+test_route = 'DvrCompression/Workers/Test'
+network = 'none'
+if args.worker:
+    network = 'dvr-' + secrets.token_hex(6)
+    image = network + '-sshd'
+    subprocess.run(['docker', 'build', '-t', image, '-'], text=True, check=True, input="""
+FROM alpine:3.22
+RUN apk add --no-cache openssh ffmpeg && adduser -D encode && passwd -d encode
+CMD ["sh","-ec","ssh-keygen -A; exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no"]
+""")
+    atexit.register(docker, 'image', 'rm', image)
+    docker('network', 'create', '--internal', network)
+    atexit.register(docker, 'network', 'rm', network)
+    worker_id = docker('run', '-d', '--rm', '--network', network, '--network-alias', 'worker', image)
+    atexit.register(docker, 'rm', '-f', worker_id)
+    docker('exec', worker_id, 'sh', '-ec',
+           'mkdir -m 700 /home/encode/.ssh; ssh-keygen -q -t ed25519 -N "" -f /tmp/test_key; '
+           'mv /tmp/test_key.pub /home/encode/.ssh/authorized_keys; chown -R encode:encode /home/encode/.ssh')
+container = docker('run', '-d', '--rm', '--network', network,
                    '-v', f'{args.package.resolve()}:/package:ro', '--tmpfs', '/cache', '--tmpfs', '/config/data',
                    '--entrypoint', '/bin/sh', args.image, '-c',
                    'mkdir -p /config/plugins/DvrCompression && '
-                   'cp /package/Jellyfin.Plugin.DvrCompression.dll /config/plugins/DvrCompression/ && '
+                   'cp /package/*.dll /config/plugins/DvrCompression/ && '
                    'exec /jellyfin/jellyfin')
 token = ''
 
@@ -37,8 +57,31 @@ def api(route, payload=None, code=False):
     opts = ['-o', '/dev/null', '-w', '%{http_code}'] if code else ['-f']
     if payload is not None:
         opts.extend(['-H', 'Content-Type: application/json', '-d', json.dumps(payload)])
-    return execute('curl', '-s', '--max-time', '5', '-H', 'Authorization: ' + auth, *opts,
+    return execute('curl', '-s', '--max-time', '30', '-H', 'Authorization: ' + auth, *opts,
                    'http://127.0.0.1:8096/' + route)
+
+
+def connect_worker(config):
+    key = subprocess.check_output(['docker', 'exec', worker_id, 'sh', '-ec', 'cat /tmp/test_key; rm /tmp/test_key'])
+    subprocess.run(['docker', 'exec', '-i', container, 'sh', '-ec',
+                    'umask 077; cat > /config/data/dvr-compression/test_key'], input=key, check=True)
+    worker = dict(Name='test-worker', Host='worker', Port=22, User='encode', PrivateKeyPath='test_key',
+                  HostKeySha256='', FfmpegPath='/usr/bin/ffmpeg', Threads=2, Enabled=True)
+    key_path = '/config/data/dvr-compression/test_key'
+    execute('chmod', '0644', key_path)
+    unsafe = json.loads(api(test_route, worker))
+    assert not unsafe['Reachable'] and '0600' in unsafe['Error'], unsafe
+    execute('chmod', '0600', key_path)
+    offered = json.loads(api(test_route, worker))
+    assert not offered['Reachable'] and offered['Fingerprint'].startswith('SHA256:'), offered
+    worker['HostKeySha256'] = 'SHA256:' + 'A' * 43
+    refused = json.loads(api(test_route, worker))
+    assert not refused['Reachable'] and refused['Fingerprint'] == offered['Fingerprint'], refused
+    assert 'mismatched' in refused['Error'] and not refused.get('Version'), refused
+    worker['HostKeySha256'] = offered['Fingerprint']
+    connected = json.loads(api(test_route, worker))
+    assert connected['Reachable'] and connected['Version'].startswith('ffmpeg version'), connected
+    config.update(Workers=[worker], LocalFallbackHours=24)
 
 
 def stage(config):
@@ -62,8 +105,10 @@ def stage(config):
             job, = rows
             assert job['path'] == path and job['state'] != 'failed', job
             if job['state'] == 'staged':
+                assert job['worker'] == ('test-worker' if args.worker else 'local') and job['progress'] == 100, job
                 assert job['output_path'] == root + '/.Sample.compressed.mkv' and job['output_size'] > 0
                 execute('test', '-s', job['output_path'])
+                execute('test', '!', '-e', root + '/.Sample.partial.mkv')
                 assert original == execute('sha256sum', path)
                 return
         time.sleep(5)
@@ -92,11 +137,14 @@ try:
     config = json.loads(api(config_route))
     assert not config['Enabled'] and not config['ReplaceOriginals']
     assert [config[k] for k in ('DelayHours', 'HealthTimeoutHours', 'LocalFallbackHours', 'LocalThreads')] == [24, 72, 12, 2]
-    if args.stage:
+    if args.worker:
+        connect_worker(config)
+    if args.stage or args.worker:
         stage(config)
     api('Users/New', dict(Name='viewer', Password=password))
     token = json.loads(api('Users/AuthenticateByName', dict(Username='viewer', Pw=password)))['AccessToken']
     assert api(jobs_route, code=True) == '403'
+    assert api(test_route, {}, code=True) == '403'
     print('DVR Compression integration passed')
 except Exception:
     print(docker('logs', '--tail', '50', container))

@@ -14,8 +14,11 @@ namespace Jellyfin.Plugin.DvrCompression;
 internal sealed class CompressionService(
     Jobs jobs, IApplicationPaths paths, ILiveTvManager liveTv, IRecordingsManager recordings,
     ISessionManager sessions, ILibraryManager library, IMediaEncoder encoder,
-    ILogger<CompressionService> logger) : BackgroundService
+    RemoteEncoder remote, ILogger<CompressionService> logger) : BackgroundService
 {
+    private sealed record Running(Assignment Slot, CancellationTokenSource Stop, Task<bool> Lost);
+    private readonly Dictionary<Worker, (DateTimeOffset Checked, bool Online)> _health = [];
+    private readonly WorkerPolicy _policy = new();
     private HashSet<Source> _previous = [];
     private readonly Queue<(long Id, Source Source)> _eligible = new();
     private static CompressionConfig? Config => Plugin.Instance?.Configuration;
@@ -36,37 +39,43 @@ internal sealed class CompressionService(
         await Task.Yield();
         var nextScan = DateTime.MinValue;
         using var tick = new PeriodicTimer(TimeSpan.FromSeconds(15));
-        Task? running = null;
-        CancellationTokenSource? attempt = null;
+        var running = new Dictionary<string, Running>(StringComparer.OrdinalIgnoreCase);
         try
         {
             do
             {
                 try
                 {
-                    if (running is { IsCompleted: true })
+                    foreach (var item in running.Values.Where(r => r.Lost.IsCompleted).ToArray())
                     {
-                        var finished = running;
-                        running = null;
-                        attempt!.Dispose();
-                        attempt = null;
-                        await finished;
+                        running.Remove(item.Slot.Name);
+                        item.Stop.Dispose();
+                        if (await item.Lost && item.Slot.Remote is { } failed)
+                            _health[failed] = (DateTimeOffset.UtcNow, false);
                     }
 
                     if (Config is not { Enabled: true } settings)
                     {
-                        attempt?.Cancel();
+                        foreach (var item in running.Values) item.Stop.Cancel();
+                        _health.Clear();
                         _previous.Clear();
                         _eligible.Clear();
                         nextScan = DateTime.MinValue;
                         continue;
                     }
 
+                    var workers = settings.Workers.Where(w => w.Enabled).ToArray();
+                    foreach (var item in running.Values)
+                        if (item.Slot.Remote is { } assigned && !workers.Contains(assigned)) item.Stop.Cancel();
+                    await CheckWorkers(workers, stoppingToken);
+                    var slots = _policy.Available(workers, w => _health[w].Online,
+                        running.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase), DateTimeOffset.UtcNow,
+                        settings.LocalFallbackHours);
                     bool scan = DateTime.UtcNow >= nextScan;
-                    if (!scan && running == null && _eligible.Count == 0) continue;
+                    if (!scan && running.Count == 0 && _eligible.Count == 0) continue;
                     if (await Busy(stoppingToken))
                     {
-                        attempt?.Cancel();
+                        foreach (var item in running.Values) item.Stop.Cancel();
                         continue;
                     }
 
@@ -77,13 +86,17 @@ internal sealed class CompressionService(
                         await Discover(settings, stoppingToken);
                     }
 
-                    if (running != null || !_eligible.TryDequeue(out var job)) continue;
-                    attempt = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                    running = ProcessJob(job.Id, job.Source, settings, attempt.Token);
+                    foreach (var slot in slots)
+                    {
+                        if (!_eligible.TryDequeue(out var job)) break;
+                        var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                        running.Add(slot.Name, new(slot, stop,
+                            ProcessJob(job.Id, job.Source, settings, slot, stop.Token)));
+                    }
                 }
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
-                    attempt?.Cancel();
+                    foreach (var item in running.Values) item.Stop.Cancel();
                     logger.LogWarning(ex, "DVR Compression scheduler error");
                 }
             }
@@ -91,9 +104,24 @@ internal sealed class CompressionService(
         }
         finally
         {
-            attempt?.Cancel();
-            if (running != null) await running;
-            attempt?.Dispose();
+            foreach (var item in running.Values) item.Stop.Cancel();
+            try { await Task.WhenAll(running.Values.Select(r => r.Lost)); }
+            finally { foreach (var item in running.Values) item.Stop.Dispose(); }
+        }
+    }
+
+    private async Task CheckWorkers(Worker[] workers, CancellationToken ct)
+    {
+        foreach (var old in _health.Keys.Except(workers).ToArray()) _health.Remove(old);
+        var checks = workers.Distinct().Where(w => !_health.TryGetValue(w, out var status) ||
+            DateTimeOffset.UtcNow - status.Checked >= TimeSpan.FromMinutes(5))
+            .Select(async worker => (worker, result: string.IsNullOrWhiteSpace(worker.HostKeySha256)
+                ? new WorkerTest(false, null, null, "No pinned host key")
+                : await remote.Test(worker, ct)));
+        foreach (var (worker, result) in await Task.WhenAll(checks))
+        {
+            _health[worker] = (DateTimeOffset.UtcNow, result.Reachable);
+            if (!result.Reachable) logger.LogWarning("Worker {Worker}: {Error}", worker.Name, result.Error);
         }
     }
 
@@ -189,13 +217,17 @@ internal sealed class CompressionService(
         return cmd.ExecuteScalar() != null;
     }
 
-    private async Task ProcessJob(long id, Source source, CompressionConfig settings, CancellationToken ct)
+    // True signals a lost worker so the scheduler can invalidate its cached health.
+    private async Task<bool> ProcessJob(long id, Source source, CompressionConfig settings, Assignment slot, CancellationToken ct)
     {
         var path = source.Path;
         var prefix = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileNameWithoutExtension(path));
         var partial = prefix + ".partial.mkv";
         var staged = prefix + ".compressed.mkv";
-        jobs.Move(id, "probing");
+        var indexed = prefix + $".indexed-{Guid.NewGuid():N}.mkv";
+        var candidate = slot.Remote == null ? partial : indexed;
+        bool localStarted = false;
+        jobs.Move(id, "probing", worker: slot.Name);
         try
         {
             if (!InDvrFolder(path, Roots()) || Source.Inspect(path) != source) throw new IOException("Source changed before probing");
@@ -206,30 +238,52 @@ internal sealed class CompressionService(
             var samples = await runner.Sample(path, input.Duration, ct);
             var cadence = Idet.Decide(input.FieldOrder, samples);
             jobs.Move(id, "encoding", cadence: cadence, decision: JsonSerializer.Serialize(new { input, samples }), output: partial);
-            await runner.Encode(path, partial, cadence, ct);
-            jobs.Move(id, "verifying");
-            var output = await runner.CheckOutput(partial, ct);
+            void Report(string line)
+            {
+                if (WorkerProtocol.Progress(line, input.Duration) is int percent) jobs.Report(id, percent);
+            }
+
+            if (slot.Remote is { } worker)
+            {
+                await remote.Encode(worker, path, partial, cadence, Report, ct);
+                try { await runner.Remux(partial, indexed, ct); }
+                finally { File.Delete(partial); }
+            }
+            else
+            {
+                localStarted = true;
+                await runner.Encode(path, partial, cadence, Report, ct);
+            }
+            jobs.Report(id, 99);
+            jobs.Move(id, "verifying", output: candidate);
+            var output = await runner.CheckOutput(candidate, ct);
             var check = Verification.Compare(input, output);
             if (!check.Passed) throw new InvalidDataException(string.Join("; ", check.Reasons));
             if (!InDvrFolder(path, Roots()) || Source.Inspect(path) != source) throw new IOException("Source changed during job");
             ct.ThrowIfCancellationRequested();
-            var bytes = new FileInfo(partial).Length;
-            File.Move(partial, staged);
+            var bytes = new FileInfo(candidate).Length;
+            File.Move(candidate, staged);
             jobs.Move(id, "staged", output: staged, bytes: bytes);
             logger.LogInformation("Staged {Path} as {Output}: {Old} → {New} bytes", path, staged, source.Size, bytes);
+        }
+        catch (WorkerFailure ex)
+        {
+            jobs.WorkerLost(id, ex.Message);
+            logger.LogWarning(ex, "Worker lost while processing {Path}", path);
+            return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Preserve interrupted work without reusing it or blocking the next attempt.
             string? interrupted = null;
-            if (File.Exists(partial))
+            if (localStarted && File.Exists(partial))
             {
                 interrupted = prefix + $".interrupted-{Guid.NewGuid():N}.mkv";
                 try { File.Move(partial, interrupted); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     jobs.Move(id, "failed", "Could not preserve interrupted output: " + ex.Message);
-                    return;
+                    return false;
                 }
             }
             jobs.Move(id, "queued", "Interrupted; waiting for idle server", output: interrupted);
@@ -239,5 +293,10 @@ internal sealed class CompressionService(
             jobs.Move(id, "failed", ex.Message);
             logger.LogError(ex, "DVR Compression failed for {Path}", path);
         }
+        finally
+        {
+            if (slot.Remote != null && File.Exists(indexed)) File.Delete(indexed);
+        }
+        return false;
     }
 }

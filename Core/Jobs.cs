@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.Data.Sqlite;
 
 namespace Jellyfin.Plugin.DvrCompression;
@@ -14,6 +15,26 @@ internal sealed record Source(string Path, long Size, long Mtime)
 
 internal sealed class Jobs(string file)
 {
+    private readonly ConcurrentDictionary<long, int> _progress = new();
+
+    public void Report(long id, int percent) => _progress[id] = percent;
+
+    public void WorkerLost(long id, string reason)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        // Each transition into probing already charged one attempt.
+        cmd.CommandText = """
+            UPDATE jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
+                error=$reason, output_path=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE job_id=$id AND state='encoding'
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$reason", reason);
+        if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("Job is not encoding");
+        _progress.TryRemove(id, out _);
+    }
+
     private SqliteConnection Open()
     {
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -107,13 +128,13 @@ internal sealed class Jobs(string file)
     }
 
     public void Move(long id, string state, string? error = null, Cadence? cadence = null,
-        string? decision = null, string? output = null, long? bytes = null)
+        string? decision = null, string? output = null, long? bytes = null, string? worker = null)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             UPDATE jobs SET state=$next, updated_at=CURRENT_TIMESTAMP, error=$error,
-                attempts=attempts+($next='probing'), worker='local',
+                attempts=attempts+($next='probing'), worker=coalesce($worker,worker,'local'),
                 cadence=coalesce($cadence,cadence), decision_json=coalesce($decision,decision_json),
                 output_path=coalesce($output,output_path), output_size=$bytes
             WHERE job_id=$id AND (
@@ -126,12 +147,14 @@ internal sealed class Jobs(string file)
             """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$next", state);
+        cmd.Parameters.AddWithValue("$worker", (object?)worker ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$error", (object?)error ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$cadence", (object?)cadence?.ToString() ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$decision", (object?)decision ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$output", (object?)output ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$bytes", (object?)bytes ?? DBNull.Value);
         if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException($"Invalid job transition: {id} → {state}");
+        if (state != "verifying") _progress.TryRemove(id, out _);
     }
 
     public List<Dictionary<string, object?>> Recent()
@@ -145,6 +168,7 @@ internal sealed class Jobs(string file)
         {
             var row = new Dictionary<string, object?>();
             for (int i = 0; i < r.FieldCount; ++i) row[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i);
+            row["progress"] = row["state"] is "staged" or "replaced" ? 100 : _progress.GetValueOrDefault((long)row["job_id"]!);
             rows.Add(row);
         }
 

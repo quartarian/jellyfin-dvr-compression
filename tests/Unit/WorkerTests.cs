@@ -1,0 +1,98 @@
+using Xunit;
+
+namespace Jellyfin.Plugin.DvrCompression;
+
+public class WorkerTests
+{
+    [Fact]
+    public void ExecPreservesLiteralArguments()
+    {
+        var command = WorkerProtocol.Command("/opt/It's FFmpeg/bin/ffmpeg",
+            ["", "a 'quoted' path", "; $(touch bad) | `id`", "a\nb", "0:a?", "\\\"$HOME"]);
+        Assert.Equal("exec '/opt/It'\\''s FFmpeg/bin/ffmpeg' '' 'a '\\''quoted'\\'' path' " +
+                     "'; $(touch bad) | `id`' 'a\nb' '0:a?' '\\\"$HOME'", command);
+        Assert.Throws<ArgumentException>(() => WorkerProtocol.Command("ffmpeg", ["a\0b"]));
+        Assert.Throws<ArgumentException>(() => WorkerProtocol.Command("-c", ["run"]));
+    }
+
+    [Fact]
+    public void PinsAreRequiredAndCaseSensitive()
+    {
+        var pin = "SHA256:" + new string('A', 43);
+        Assert.True(WorkerProtocol.Trusted(pin, pin));
+        Assert.False(WorkerProtocol.Trusted(null, pin));
+        Assert.False(WorkerProtocol.Trusted("", pin));
+        Assert.False(WorkerProtocol.Trusted(pin, pin[..^1] + "a"));
+        Assert.False(WorkerProtocol.Trusted("SHA256:", "SHA256:"));
+    }
+
+    [Theory]
+    [InlineData("out_time_us=25000000", 25)]
+    [InlineData("out_time_us=-1", 0)]
+    [InlineData("out_time_us=100000000", 99)]
+    [InlineData("out_time_us=N/A", null)]
+    [InlineData("out_time_ms=25000000", null)]
+    [InlineData("frame=42", null)]
+    public void ProgressUsesMicroseconds(string line, int? expected) =>
+        Assert.Equal(expected, WorkerProtocol.Progress(line, 100));
+
+    [Fact]
+    public void PreferenceCapacityAndContinuousOutage()
+    {
+        var first = new Worker { Name = "z", Enabled = true };
+        var second = new Worker { Name = "a", Enabled = true };
+        Worker[] workers = [first, new() { Name = "disabled" }, second];
+        var clock = DateTimeOffset.UnixEpoch;
+        var busy = new HashSet<string>();
+        var policy = new WorkerPolicy();
+        string[] Slots(bool online) => policy.Available(workers, _ => online, busy, clock, 12)
+            .Select(slot => slot.Name).ToArray();
+        Assert.Equal(new[] { "z", "a" }, Slots(true));
+        busy.Add("z");
+        Assert.Equal("a", Assert.Single(Slots(true)));
+        busy.Add("a");
+        Assert.Empty(Slots(true));
+        busy.Clear();
+        Assert.Empty(Slots(false));
+        clock = clock.AddHours(11);
+        Assert.Empty(Slots(false));
+        Assert.NotEmpty(Slots(true));
+        Assert.Empty(Slots(false));
+        clock = clock.AddHours(1);
+        Assert.Empty(Slots(false));
+        clock = clock.AddHours(11);
+        Assert.Equal("local", Assert.Single(Slots(false)));
+        busy.Add("local");
+        Assert.Empty(Slots(false));
+        busy.Clear();
+        Assert.Equal("local", Assert.Single(policy.Available([], _ => false, busy, clock, 12)).Name);
+    }
+
+    [Fact]
+    public void WorkerLossStopsAfterThirdAttempt()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var jobs = new Jobs(Path.Combine(dir.FullName, "test.db"));
+            jobs.Initialize();
+            jobs.Enqueue(new Source("test.ts", 100, 1), null);
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                var job = Assert.Single(jobs.Pending());
+                jobs.Move(job.Id, "probing", worker: "remote");
+                jobs.Move(job.Id, "encoding");
+                jobs.Report(job.Id, 35);
+                Assert.Equal(35, Assert.Single(jobs.Recent())["progress"]);
+                jobs.WorkerLost(job.Id, "Connection lost");
+            }
+            Assert.Empty(jobs.Pending());
+            var row = Assert.Single(jobs.Recent());
+            Assert.Equal("remote", row["worker"]);
+            Assert.Equal("failed", row["state"]);
+            Assert.Equal("Connection lost", row["error"]);
+            Assert.Equal(3L, row["attempts"]);
+        }
+        finally { dir.Delete(true); }
+    }
+}

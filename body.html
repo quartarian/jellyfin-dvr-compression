@@ -4,23 +4,42 @@
 <body>
 <div id="DvrCompressionPage" data-role="page" class="page type-interior pluginConfigurationPage">
   <div data-role="content"><div class="content-primary">
-    <h1>DVR Compression</h1>
-    <p>Dry run only. Verified copies stay next to the original recordings and use additional disk space.</p>
+    <style>
+      #DvrCompressionPage .sectionTitleContainer { display:flex; align-items:center; flex-wrap:wrap; gap:.6em }
+      #DvrCompressionPage .worker { padding:1em; margin:1em 0; overflow-wrap:anywhere }
+      #DvrCompressionPage .fields { display:grid; gap:1em; grid-template-columns:repeat(auto-fit,minmax(min(17em,100%),1fr)) }
+      #DvrCompressionPage .inputContainer { min-width:0 }
+      #DvrCompressionPage [hidden] { display:none!important }
+    </style>
+    <div class="sectionTitleContainer"><h1 class="sectionTitle">DVR Compression</h1></div>
+    <p class="fieldDescription">Dry run only. Verified copies stay next to the original recordings and use additional disk space.</p>
     <form>
-      <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" name="Enabled"><span>Enable compression</span></label></div>
-      <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" name="ReplaceOriginals"><span>Replace originals (inactive until milestone 3)</span></label></div>
-      <div class="inputContainer"><label>Delay after recording (hours)<input is="emby-input" type="number" name="DelayHours" required min="0"></label></div>
-      <div class="inputContainer"><label>Recording Health timeout after recording (hours)<input is="emby-input" type="number" name="HealthTimeoutHours" required min="0"></label></div>
-      <div class="inputContainer"><label>Local fallback after (hours, reserved for remote workers)<input is="emby-input" type="number" name="LocalFallbackHours" required min="0"></label></div>
-      <div class="inputContainer"><label>Local threads<input is="emby-input" type="number" name="LocalThreads" min="1" max="256" required></label></div>
+      <div class="checkboxContainer"><label><input is="emby-checkbox" id="dcEnable" type="checkbox" name="Enabled"><span>Enable compression</span></label></div>
+      <div class="checkboxContainer"><label><input is="emby-checkbox" id="dcReplace" type="checkbox" name="ReplaceOriginals"><span>Replace originals (inactive until milestone 3)</span></label></div>
+      <div class="fields">
+        <div class="inputContainer"><input is="emby-input" id="dcDelay" label="Delay after recording (hours)" type="number" name="DelayHours" required min="0"></div>
+        <div class="inputContainer"><input is="emby-input" id="dcTimeout" label="Recording Health timeout (hours)" type="number" name="HealthTimeoutHours" required min="0"></div>
+        <div class="inputContainer"><input is="emby-input" id="dcFallback" label="Local fallback after (hours)" type="number" name="LocalFallbackHours" required min="0"></div>
+        <div class="inputContainer"><input is="emby-input" id="dcThreads" label="Local threads" type="number" name="LocalThreads" min="1" max="256" required></div>
+      </div>
+      <div class="verticalSection verticalSection-extrabottompadding">
+        <div class="sectionTitleContainer">
+          <h2 class="sectionTitle">SSH workers</h2>
+          <button is="emby-button" type="button" class="raised" id="dcAdd">Add worker</button>
+        </div>
+        <p class="fieldDescription">Workers are preferred in list order. Place each key in the dvr-compression data directory with mode 0600. Verify the fingerprint with the worker administrator before pinning, then test again and save.</p>
+        <div id="dcWorkers"></div>
+      </div>
       <button is="emby-button" class="raised button-submit block" type="submit" disabled>Save</button>
     </form>
     <p role="status"></p>
-    <h2>Recent jobs</h2>
-    <button is="emby-button" class="raised" type="button" id="refreshCompression">Refresh</button>
+    <div class="sectionTitleContainer">
+      <h2 class="sectionTitle">Recent jobs</h2>
+      <button is="emby-button" class="raised" type="button" id="refreshCompression">Refresh</button>
+    </div>
     <div style="overflow:auto">
       <table style="border-spacing:1em;text-align:left">
-        <thead><tr><th>Recording</th><th>State</th><th>Cadence</th><th>Source bytes</th><th>Output bytes</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
+        <thead><tr><th>Recording</th><th>State</th><th>Worker</th><th>Progress</th><th>Cadence</th><th>Source bytes</th><th>Output bytes</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
