@@ -80,7 +80,7 @@ public class WorkerTests
             for (int attempt = 1; attempt <= 3; attempt++)
             {
                 var job = Assert.Single(jobs.Pending());
-                jobs.Move(job.Id, "probing", worker: "remote");
+                Assert.True(jobs.TryClaim(job.Id, "remote", DateTime.MinValue));
                 jobs.Move(job.Id, "encoding");
                 jobs.Report(job.Id, 35);
                 Assert.Equal(35, Assert.Single(jobs.Recent())["progress"]);

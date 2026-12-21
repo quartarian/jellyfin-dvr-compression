@@ -13,7 +13,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
     public async Task<Probe> ProbeAsync(string path, CancellationToken ct)
     {
         var result = await Run(encoder.ProbePath, ["-v", "error", "-show_entries",
-            "format=duration:stream=codec_type,codec_name,field_order,closed_captions", "-of", "json", path], ct);
+            "format=duration:stream=index,codec_type,codec_name,field_order,closed_captions", "-of", "json", path], ct);
         using var json = JsonDocument.Parse(result.Text);
         var streams = json.RootElement.GetProperty("streams").EnumerateArray().ToArray();
         var video = streams.First(s => s.GetProperty("codec_type").GetString() == "video");
@@ -22,11 +22,46 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         var duration = double.Parse(json.RootElement.GetProperty("format").GetProperty("duration").GetString()!,
             CultureInfo.InvariantCulture);
         if (!double.IsFinite(duration) || duration <= 0) throw new InvalidDataException("Missing or invalid duration");
+        // Match the encoder's mapping order, independent of the source PID order.
+        var copied = streams.Where(s => s.GetProperty("codec_type").GetString() == "audio")
+            .Concat(streams.Where(s => s.GetProperty("codec_type").GetString() == "subtitle")).ToArray();
+        var packets = copied.ToDictionary(s => s.GetProperty("index").GetInt32(), _ => new PacketSpan());
+        if (packets.Count > 0)
+        {
+            // Matroska stream.duration is frequently absent. Measure each track's
+            // own packet span, not the container duration (especially for sparse subtitles).
+            await Run(encoder.ProbePath, ["-v", "error", "-show_packets", "-show_entries",
+                "packet=stream_index,pts_time,duration_time:packet_side_data=", "-of", "csv=p=0", path], ct,
+                packet: line =>
+                {
+                    var fields = line.Split(',', 4);
+                    if (fields.Length >= 3 && int.TryParse(fields[0], out var index) &&
+                        packets.TryGetValue(index, out var span)) span.Add(fields[1], fields[2]);
+                });
+        }
         return new(duration, video.GetProperty("codec_name").GetString()!,
             video.TryGetProperty("field_order", out var field) ? field.GetString() : null, audio,
             ClosedCaptions: video.TryGetProperty("closed_captions", out var cc) && cc.GetInt32() == 1,
             Subtitles: streams.Count(s => s.GetProperty("codec_type").GetString() == "subtitle"),
-            SubRip: streams.Count(s => s.TryGetProperty("codec_name", out var codec) && codec.GetString() == "subrip"));
+            SubRip: streams.Count(s => s.TryGetProperty("codec_name", out var codec) && codec.GetString() == "subrip"),
+            Tracks: copied.Select(s => packets[s.GetProperty("index").GetInt32()].Track(s.GetProperty("codec_name").GetString()!)).ToArray());
+    }
+
+    private sealed class PacketSpan
+    {
+        private long _packets;
+        private double _start = double.PositiveInfinity, _end = double.NegativeInfinity;
+
+        public void Add(string timestamp, string length)
+        {
+            _packets++;
+            if (!double.TryParse(timestamp, CultureInfo.InvariantCulture, out var pts)) return;
+            double.TryParse(length, CultureInfo.InvariantCulture, out var duration);
+            _start = Math.Min(_start, pts);
+            _end = Math.Max(_end, pts + duration);
+        }
+
+        public CopiedTrack Track(string codec) => new(codec, _packets, _end > _start ? _end - _start : null);
     }
 
     public async Task<Idet[]> Sample(string path, double duration, CancellationToken ct)
@@ -35,10 +70,18 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         for (var i = 0; i < samples.Length; ++i)
         {
             var offset = Math.Max(0, duration - 60) * i / (samples.Length - 1);
-            var result = await Run(encoder.EncoderPath, ["-nostdin", "-hide_banner", "-nostats",
+            // Capture every summary as stderr is drained, before Run trims its diagnostic tail.
+            var summaries = new StringBuilder();
+            await Run(encoder.EncoderPath, ["-nostdin", "-hide_banner", "-nostats",
                 "-threads", _count, "-filter_threads", _count, "-ss", offset.ToString("F3", CultureInfo.InvariantCulture),
-                "-i", path, "-t", "60", "-map", "0:v:0", "-vf", "idet", "-progress", "pipe:1", "-f", "null", "-"], ct);
-            samples[i] = Idet.Parse(result.Log);
+                "-i", path, "-t", "60", "-map", "0:v:0", "-vf", "idet", "-progress", "pipe:1", "-f", "null", "-"], ct,
+                diagnostic: line =>
+                {
+                    if (line.Contains("Repeated Fields:", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("Multi frame detection:", StringComparison.OrdinalIgnoreCase))
+                        summaries.AppendLine(line);
+                });
+            samples[i] = Idet.Parse(summaries.ToString());
         }
         return samples;
     }
@@ -68,18 +111,33 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         return Run(encoder.EncoderPath, args, ct);
     }
 
-    public async Task<Probe> CheckOutput(string path, CancellationToken ct)
+    public async Task<int> AudioWarnings(string path, CancellationToken ct)
     {
-        var probe = await ProbeAsync(path, ct);
-        // Matroska usually lacks nb_frames. Count actual frames during the full decode check.
-        var result = await Run(encoder.EncoderPath, ["-nostdin", "-v", "error", "-nostats", "-xerror",
-            "-threads", _count, "-filter_threads", _count, "-i", path, "-map", "0:v:0", "-map", "0:a?",
-            "-progress", "pipe:1", "-f", "null", "-"], ct);
-        return probe with { Frames = result.Frames };
+        int warnings = 0;
+        try
+        {
+            await Run(encoder.EncoderPath, ["-nostdin", "-v", "repeat+level+warning", "-nostats",
+                "-threads", _count, "-vn", "-sn", "-err_detect", "crccheck", "-i", path, "-map", "0:a",
+                "-progress", "pipe:1", "-f", "null", "-"], ct,
+                diagnostic: line =>
+                {
+                    if (line.Contains("[warning]") || line.Contains("[error]") || line.Contains("[fatal]")) warnings++;
+                });
+        }
+        catch (InvalidDataException)
+        {
+            // Even a non-zero decoder exit is advisory for copied audio.
+            warnings = Math.Max(1, warnings);
+        }
+        return warnings;
     }
 
-    private static async Task<(string Text, string Log, long Frames)> Run(
-        string executable, IEnumerable<string> arguments, CancellationToken ct, Action<string>? report = null)
+    public async Task<long> DecodeVideo(string path, CancellationToken ct) =>
+        (await Run(encoder.EncoderPath, DecodeArguments.Video(path, threads), ct)).Frames;
+
+    private static async Task<(string Text, long Frames)> Run(
+        string executable, IEnumerable<string> arguments, CancellationToken ct, Action<string>? report = null,
+        Action<string>? diagnostic = null, Action<string>? packet = null)
     {
         ct.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(executable)
@@ -93,12 +151,26 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         using var stall = new CancellationTokenSource(timeout);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, stall.Token);
         long frames = 0;
+        long audioTime = 0;
 
         async Task<string> Drain(StreamReader reader, bool stdout)
         {
             var tail = new StringBuilder();
             while (await reader.ReadLineAsync() is { } line)
             {
+                if (stdout && packet != null)
+                {
+                    packet(line);
+                    stall.CancelAfter(timeout);
+                    continue;
+                }
+                if (!stdout) diagnostic?.Invoke(line);
+                if (stdout && diagnostic != null && line.StartsWith("out_time_us=", StringComparison.Ordinal) &&
+                    long.TryParse(line.AsSpan(12), out var time) && time > audioTime)
+                {
+                    audioTime = time;
+                    stall.CancelAfter(timeout);
+                }
                 if (stdout) report?.Invoke(line);
                 // FFmpeg repeats progress reports even when stuck on the same frame.
                 if (stdout && line.StartsWith("frame=", StringComparison.Ordinal) &&
@@ -139,6 +211,6 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         var log = await stderr;
         if (process.ExitCode != 0)
             throw new InvalidDataException($"{executable} exited {process.ExitCode}: {log[Math.Max(0, log.Length - 2048)..]}");
-        return (await stdout, log, frames);
+        return (await stdout, frames);
     }
 }

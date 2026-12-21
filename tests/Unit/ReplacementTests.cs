@@ -119,7 +119,7 @@ public class ReplacementTests
             {
                 jobs.Enqueue(new Source(state + ".ts", 200, 1), null);
                 var id = Assert.Single(jobs.Pending()).Id;
-                jobs.Move(id, "probing");
+                Assert.True(jobs.TryClaim(id, "local", DateTime.MinValue));
                 jobs.Move(id, "encoding");
                 jobs.Move(id, "verifying");
                 jobs.Move(id, "staged", bytes: 50);

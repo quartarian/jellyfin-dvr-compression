@@ -14,6 +14,7 @@ public sealed class CompressionConfig : BasePluginConfiguration
 {
     public bool Enabled { get; set; }
     public bool ReplaceOriginals { get; set; }
+    public DateTime? CompressRecordedAfter { get; set; }
     public int DelayHours { get; set; } = 24;
     public int HealthTimeoutHours { get; set; } = 72;
     public int LocalFallbackHours { get; set; } = 12;
@@ -25,7 +26,24 @@ public sealed class Plugin : BasePlugin<CompressionConfig>, IHasWebPages
 {
     internal static Plugin? Instance { get; private set; }
 
-    public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer) => Instance = this;
+    public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer)
+    {
+        // Anchor the window at installation, even if compression is enabled much later.
+        if (Configuration.CompressRecordedAfter is not { Kind: DateTimeKind.Utc })
+        {
+            Configuration.CompressRecordedAfter = RecordingWindow.Cutoff(Configuration.CompressRecordedAfter, DateTime.UtcNow);
+            SaveConfiguration();
+        }
+        Instance = this;
+    }
+
+    public override void UpdateConfiguration(BasePluginConfiguration configuration)
+    {
+        var settings = (CompressionConfig)configuration;
+        settings.CompressRecordedAfter = RecordingWindow.Cutoff(
+            settings.CompressRecordedAfter ?? Configuration.CompressRecordedAfter, DateTime.UtcNow);
+        base.UpdateConfiguration(settings);
+    }
     public override string Name => "DVR Compression";
     public override Guid Id => new("2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49");
     public override string Description => "Compress DVR recordings locally or over SSH, with optional verified replacement.";
@@ -70,6 +88,14 @@ public sealed class CompressionController(IServiceProvider services) : Controlle
         Response.Headers.CacheControl = "no-store";
         return Ok(services.GetRequiredService<Jobs>().Recent());
     }
+
+    [HttpPost("Jobs/{id:long}/Skip")]
+    public IActionResult Skip(long id) =>
+        services.GetRequiredService<Jobs>().Skip(id) ? NoContent() : Conflict("Job is no longer queued");
+
+    [HttpPost("Jobs/{id:long}/Retry")]
+    public IActionResult Retry(long id) =>
+        services.GetRequiredService<Jobs>().Retry(id) ? NoContent() : Conflict("Job is not failed or skipped");
 
     [HttpGet("SavedBytes")]
     public IActionResult GetSavedBytes()

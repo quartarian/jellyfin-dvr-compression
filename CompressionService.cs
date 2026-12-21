@@ -88,10 +88,15 @@ internal sealed class CompressionService(
 
                     foreach (var slot in slots)
                     {
-                        if (!_eligible.TryDequeue(out var job)) break;
-                        var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                        running.Add(slot.Name, new(slot, stop,
-                            ProcessJob(job.Id, job.Source, settings, slot, stop.Token)));
+                        while (_eligible.TryDequeue(out var job))
+                        {
+                            if (Config is not { Enabled: true, CompressRecordedAfter: { } cutoff } current) break;
+                            if (!jobs.TryClaim(job.Id, slot.Name, cutoff)) continue;
+                            var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                            running.Add(slot.Name, new(slot, stop,
+                                ProcessJob(job.Id, job.Source, current, slot, stop.Token)));
+                            break;
+                        }
                     }
                 }
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
@@ -169,7 +174,7 @@ internal sealed class CompressionService(
         using var timers = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         var roots = Roots();
         var handled = jobs.AlreadyHandled();
-        var pending = jobs.Pending().Select(job => job.Source).ToHashSet();
+        var cutoff = RecordingWindow.Cutoff(settings.CompressRecordedAfter, DateTime.UtcNow);
         var observed = new HashSet<Source>();
         var eligible = new HashSet<Source>();
         var health = Path.Combine(paths.DataPath, "recording-health", "reports.db");
@@ -182,13 +187,14 @@ internal sealed class CompressionService(
                 !path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)) continue;
             try
             {
-                if (!InDvrFolder(path, roots) || Source.Inspect(path) is not { } source ||
-                    handled.Contains(source) || !observed.Add(source)) continue;
+                if (!InDvrFolder(path, roots) || Source.Inspect(path) is not { } source || handled.Contains(source)) continue;
+                var end = RecordingWindow.End(timer, source.Mtime);
+                if (!RecordingWindow.Includes(end, cutoff) || !observed.Add(source)) continue;
                 var age = (DateTime.UtcNow - new DateTime(source.Mtime, DateTimeKind.Utc)).TotalHours;
                 if (!_previous.Contains(source) || age < Math.Max(0, settings.DelayHours)) continue;
                 if (age < settings.HealthTimeoutHours && File.Exists(health) && !HasDecode(health, source.Path)) continue;
-                if (!pending.Contains(source))
-                    jobs.Enqueue(source, library.FindByPath(source.Path, false)?.Id.ToString("N"));
+                // Older queue entries used mtime; refresh their ordering from the actual timer too.
+                jobs.Enqueue(source, library.FindByPath(source.Path, false)?.Id.ToString("N"), end);
                 eligible.Add(source);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
@@ -217,6 +223,48 @@ internal sealed class CompressionService(
         return cmd.ExecuteScalar() != null;
     }
 
+    private async Task<(Probe Output, string Decoder)> CheckOutput(LocalEncoder local, Worker? worker,
+        string path, CancellationToken ct)
+    {
+        var output = await local.ProbeAsync(path, ct);
+        if (output.Audio.Length > 0)
+        {
+            try { output = output with { AudioDecodeWarnings = await local.AudioWarnings(path, ct) }; }
+            catch (TimeoutException ex)
+            {
+                logger.LogWarning(ex, "Audio diagnostics timed out for {Path}", path);
+                output = output with { AudioDecodeWarnings = 1 };
+            }
+        }
+
+        var decoder = "local";
+        try
+        {
+            // Probe worker health again after the (possibly hours-long) encode.
+            // Only an unavailable worker or broken transport warrants local fallback.
+            if (worker != null && (await remote.Test(worker, ct)).Reachable)
+            {
+                decoder = worker.Name;
+                try
+                {
+                    var frames = await remote.DecodeVideo(worker, path, ct);
+                    if (frames > 0) return (output with { Frames = frames }, decoder);
+                    logger.LogWarning("No frame progress from {Worker}; verifying locally", decoder);
+                }
+                catch (Exception ex) when (ex is not InvalidDataException && !ct.IsCancellationRequested)
+                {
+                    logger.LogWarning(ex, "Video verification transport failed on {Worker}; verifying locally", decoder);
+                }
+                decoder = "local";
+            }
+            return (output with { Frames = await local.DecodeVideo(path, ct) }, decoder);
+        }
+        catch (InvalidDataException ex)
+        {
+            return (output with { VideoDecodeError = ex.Message }, decoder);
+        }
+    }
+
     // True signals a lost worker so the scheduler can invalidate its cached health.
     private async Task<bool> ProcessJob(long id, Source source, CompressionConfig settings, Assignment slot, CancellationToken ct)
     {
@@ -230,7 +278,7 @@ internal sealed class CompressionService(
         bool localStarted = false;
         bool verifiedStage = false;
         bool replaceRequested = settings.ReplaceOriginals;
-        jobs.Move(id, "probing", worker: slot.Name);
+        string? decision = null;
         try
         {
             if (!InDvrFolder(path, Roots()) || Source.Inspect(path) != source) throw new IOException("Source changed before probing");
@@ -267,7 +315,13 @@ internal sealed class CompressionService(
             }
             jobs.Report(id, 99);
             jobs.Move(id, "verifying", output: candidate);
-            var output = await runner.CheckOutput(candidate, ct);
+            var (output, videoDecoder) = await CheckOutput(runner, slot.Remote, candidate, ct);
+            decision = JsonSerializer.Serialize(new
+            {
+                input, samples, fingerprint, videoDecoder, videoFrames = output.Frames,
+                videoDecodeError = output.VideoDecodeError, audioDecodeWarnings = output.AudioDecodeWarnings,
+                outputTracks = output.Tracks
+            });
             var check = Verification.Compare(input, output, extracted);
             if (!check.Passed) throw new InvalidDataException(string.Join("; ", check.Reasons));
             var outputHash = await Replacement.Fingerprint(candidate, ct);
@@ -275,7 +329,7 @@ internal sealed class CompressionService(
             ct.ThrowIfCancellationRequested();
             var bytes = new FileInfo(candidate).Length;
             File.Move(candidate, staged);
-            jobs.Move(id, "staged", output: staged, bytes: bytes, outputHash: outputHash,
+            jobs.Move(id, "staged", decision: decision, output: staged, bytes: bytes, outputHash: outputHash,
                 captions: extracted ? "SRT verified" : output.ClosedCaptions ? "A/53 preserved" : "none");
             verifiedStage = true;
             logger.LogInformation("Staged {Path} as {Output}: {Old} → {New} bytes", path, staged, source.Size, bytes);
@@ -307,7 +361,7 @@ internal sealed class CompressionService(
         }
         catch (Exception ex)
         {
-            if (!verifiedStage) jobs.Move(id, "failed", ex.Message);
+            if (!verifiedStage) jobs.Move(id, "failed", ex.Message, decision: decision);
             logger.LogError(ex, "DVR Compression failed for {Path}", path);
         }
         finally

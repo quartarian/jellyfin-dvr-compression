@@ -16,6 +16,10 @@
     <form>
       <div class="checkboxContainer"><label><input is="emby-checkbox" id="dcEnable" type="checkbox" name="Enabled"><span>Enable compression</span></label></div>
       <div class="checkboxContainer"><label><input is="emby-checkbox" id="dcReplace" type="checkbox" name="ReplaceOriginals"><span>Replace originals (delete the TS after verification and library import)</span></label></div>
+      <div class="inputContainer">
+        <input is="emby-input" id="dcCutoff" label="Compress recordings that finished after" type="datetime-local" step="1" required>
+        <div class="fieldDescription">Shown in your local time. Starts at first launch. Move this earlier to include older recordings, including those that finished exactly at the cutoff.</div>
+      </div>
       <div class="fields">
         <div class="inputContainer"><input is="emby-input" id="dcDelay" label="Delay after recording (hours)" type="number" name="DelayHours" required min="0"></div>
         <div class="inputContainer"><input is="emby-input" id="dcTimeout" label="Recording Health timeout (hours)" type="number" name="HealthTimeoutHours" required min="0"></div>
@@ -40,7 +44,7 @@
     </div>
     <div style="overflow:auto">
       <table style="border-spacing:1em;text-align:left">
-        <thead><tr><th>Recording</th><th>State</th><th>Worker</th><th>Progress</th><th>Cadence</th><th>Captions</th><th>Source</th><th>Output</th><th>Saved</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
+        <thead><tr><th>Recording</th><th>State</th><th>Action</th><th>Worker</th><th>Progress</th><th>Cadence</th><th>Captions</th><th>Source</th><th>Output</th><th>Saved</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

@@ -6,10 +6,11 @@
     const form = page.querySelector("form");
     const save = form.querySelector("button[type=submit]");
     const inputs = form.querySelectorAll("input[name]");
+    const cutoff = page.querySelector("#dcCutoff");
     const status = page.querySelector("[role=status]");
     const list = page.querySelector("#dcWorkers");
     const editors = new Map();
-    let config, timer;
+    let config, timer, displayedCutoff;
     let serial = 0;
 
     function button(parent, text, action) {
@@ -112,6 +113,24 @@
         return bytes.toLocaleString(undefined, {maximumFractionDigits: 2}) + " " + units[index];
     }
 
+    function jobAction(cell, job) {
+        const action = job.state === "queued" ? "Skip" :
+            ["failed", "skipped"].includes(job.state) ? "Retry" : null;
+        if (!action) return;
+        const control = button(cell, action, async () => {
+            control.disabled = true;
+            try {
+                await api.ajax({type: "POST", url: api.getUrl("DvrCompression/Jobs/" + job.job_id + "/" + action)});
+                status.textContent = action === "Skip" ? "Job skipped." : "Job queued for the next eligible scan.";
+            } catch (error) {
+                status.textContent = action + " failed. The job may have changed state.";
+            } finally {
+                control.disabled = false;
+                await refresh();
+            }
+        });
+    }
+
     async function refresh() {
         try {
             const [rows, saved] = await Promise.all([
@@ -127,6 +146,7 @@
                     const value = job[key];
                     const bytes = ["size", "output_size", "saved_bytes"].includes(key);
                     row.insertCell().textContent = value == null ? "" : bytes ? size(value) : String(value) + (key === "progress" ? "%" : "");
+                    if (key === "state") jobAction(row.insertCell(), job);
                 }
             }
             if (!rows.length) body.insertRow().insertCell().textContent = "No jobs yet.";
@@ -141,6 +161,9 @@
         save.disabled = true;
         try {
             config = await api.getPluginConfiguration(id);
+            const utc = new Date(config.CompressRecordedAfter);
+            cutoff.value = new Date(utc.getTime() - utc.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+            displayedCutoff = cutoff.value;
             list.textContent = "";
             editors.clear();
             for (const worker of config.Workers || []) addWorker(worker);
@@ -170,7 +193,13 @@
             for (const input of inputs) {
                 config[input.name] = input.type === "checkbox" ? input.checked : input.valueAsNumber;
             }
-            await api.updatePluginConfiguration(id, config);
+            // Preserve the server's full timestamp (including fractional seconds) on unrelated edits.
+            const localValue = cutoff.value;
+            const updated = Object.assign({}, config);
+            if (localValue !== displayedCutoff) updated.CompressRecordedAfter = new Date(localValue).toISOString();
+            await api.updatePluginConfiguration(id, updated);
+            config = updated;
+            displayedCutoff = localValue;
             status.textContent = "Settings saved.";
         } catch (error) {
             status.textContent = "Could not save settings: " + error;

@@ -11,9 +11,16 @@ internal sealed record Idet(int Neither, int Top, int Bottom, int Tff, int Bff, 
     {
         static int[] Counts(string log, string pattern)
         {
-            var match = Regex.Match(log, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-            if (!match.Success) throw new InvalidDataException("Missing idet summary");
-            return match.Groups.Cast<Group>().Skip(1).Select(g => int.Parse(g.Value, CultureInfo.InvariantCulture)).ToArray();
+            // FFmpeg may initialize several idet instances, including an empty first one.
+            var matches = Regex.Matches(log, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (matches.Count == 0) throw new InvalidDataException("Missing idet summary");
+            var totals = new int[matches[0].Groups.Count - 1];
+            foreach (Match match in matches)
+            {
+                for (int i = 0; i < totals.Length; i++)
+                    totals[i] = checked(totals[i] + int.Parse(match.Groups[i + 1].Value, CultureInfo.InvariantCulture));
+            }
+            return totals;
         }
 
         var fields = Counts(log, @"Repeated Fields:\s*Neither:\s*(\d+)\s+Top:\s*(\d+)\s+Bottom:\s*(\d+)");
@@ -77,8 +84,19 @@ internal static class EncoderArguments
     }
 }
 
+internal sealed record CopiedTrack(string Codec, long Packets, double? Duration);
+
 internal sealed record Probe(double Duration, string Video, string? FieldOrder, string[] Audio, long Frames = 0,
-    bool ClosedCaptions = false, int Subtitles = 0, int SubRip = 0);
+    bool ClosedCaptions = false, int Subtitles = 0, int SubRip = 0, CopiedTrack[]? Tracks = null,
+    int AudioDecodeWarnings = 0, string? VideoDecodeError = null);
+
+internal static class DecodeArguments
+{
+    public static string[] Video(string input, int threads) =>
+        ["-nostdin", "-v", "error", "-nostats", "-xerror", "-threads", threads.ToString(CultureInfo.InvariantCulture),
+         "-an", "-sn", "-i", input, "-map", "0:v:0", "-progress", input == "pipe:0" ? "pipe:2" : "pipe:1",
+         "-f", "null", "-"];
+}
 
 internal sealed record Verification(IReadOnlyList<string> Reasons)
 {
@@ -92,13 +110,36 @@ internal sealed record Verification(IReadOnlyList<string> Reasons)
             Math.Abs(output.Duration - source.Duration) > Math.Max(1, source.Duration * .005))
             reasons.Add($"Invalid or mismatched duration: {source.Duration}s → {output.Duration}s");
         if (output.Video != "hevc") reasons.Add("Expected HEVC video");
-        if (output.Frames <= 0) reasons.Add("No decoded video frames");
-        if (output.Subtitles < source.Subtitles + (extracted ? 1 : 0) ||
+        if (output.VideoDecodeError != null) reasons.Add("Video decode failed: " + output.VideoDecodeError);
+        else if (output.Frames <= 0) reasons.Add("No decoded video frames");
+        if (output.Subtitles != source.Subtitles + (extracted ? 1 : 0) ||
             (extracted && output.SubRip <= source.SubRip)) reasons.Add("Missing subtitle or extracted caption track");
         if (source.ClosedCaptions && !output.ClosedCaptions && !extracted)
             reasons.Add("A/53 detected but no captions survived");
         if (source.Audio.Length != output.Audio.Length) reasons.Add("Audio stream count changed");
         else if (!source.Audio.SequenceEqual(output.Audio)) reasons.Add("Audio codecs changed");
+        // Copy preserves broadcast damage. Decoder warnings are telemetry, not a
+        // reason to reject a track whose packets and timeline survived the remux.
+        if (source.Tracks is { } original)
+        {
+            if (output.Tracks is not { } tracks || tracks.Length != original.Length + (extracted ? 1 : 0))
+                reasons.Add("Copied stream count changed");
+            else
+            {
+                for (int i = 0; i < original.Length; i++)
+                {
+                    var before = original[i];
+                    var after = tracks[i];
+                    if (before.Codec != after.Codec || after.Packets <= 0)
+                        reasons.Add($"Missing packets or changed codec on track {i} ({before.Codec})");
+                    if (before.Duration is double duration && (after.Duration is not double actual ||
+                        Math.Abs(duration - actual) > Math.Max(1, duration * .005)))
+                        reasons.Add($"Packet duration changed on track {i} ({before.Codec})");
+                }
+                if (extracted && (tracks[^1].Codec != "subrip" || tracks[^1].Packets <= 0))
+                    reasons.Add("Extracted caption stream has no SubRip packets");
+            }
+        }
         return new(reasons);
     }
 }

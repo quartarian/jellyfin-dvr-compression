@@ -118,6 +118,33 @@ def library_item(path):
     raise RuntimeError('Not indexed: ' + path)
 
 
+def damage_ac3(path):
+    # Keep TS continuity, PES timestamps, AC-3 sync and frame size intact. Damage
+    # one frame's coded audio blocks, so stream copy preserves the bad frame.
+    data = bytearray(subprocess.check_output(['docker', 'exec', container, 'cat', path]))
+    for pos in range((len(data) // 376) * 188, len(data), 188):
+        packet = data[pos:pos + 188]
+        assert packet[0] == 0x47
+        pid = ((packet[1] & 31) << 8) | packet[2]
+        if pid != 257 or not packet[1] & 0x40 or not packet[3] & 0x10:
+            continue
+        pes = 5 + packet[4] if packet[3] & 0x20 else 4
+        if packet[pes:pes + 3] != b'\x00\x00\x01':
+            continue
+        frame = pes + 9 + packet[pes + 8]
+        if packet[frame:frame + 2] == b'\x0b\x77' and frame + 80 <= 188:
+            data[pos + frame + 8:pos + frame + 80] = bytes(72)
+            break
+    else:
+        raise RuntimeError('No AC-3 frame start found')
+    subprocess.run(['docker', 'exec', '-i', container, 'sh', '-c', 'cat > "$1"', 'fixture', path],
+                   input=data, check=True)
+    decoded = subprocess.run(['docker', 'exec', container, '/usr/lib/jellyfin-ffmpeg/ffmpeg',
+                              '-v', 'warning', '-err_detect', 'crccheck', '-i', path, '-map', '0:a:0',
+                              '-f', 'null', '-'], capture_output=True, text=True, check=True)
+    assert 'crc mismatch' in decoded.stderr.lower(), decoded.stderr
+
+
 def stage(config):
     root = '/config/data/livetv/recordings'
     path = root + ("/O'Brien, DVR [1].ts" if args.replace else '/Sample.ts')
@@ -132,19 +159,27 @@ def stage(config):
     else:
         execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
                 'testsrc2=size=320x180:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440',
-                '-t', '5', '-c:v', 'mpeg2video', '-c:a', 'ac3', '-f', 'mpegts', path)
+                '-t', '5', '-c:v', 'mpeg2video', '-c:a', 'ac3', '-ar', '48000', '-b:a', '192k',
+                '-streamid', '1:257', '-f', 'mpegts', path)
+        if args.stage:
+            damage_ac3(path)
     original = execute('sha256sum', path)
-    timers = [dict(Id='test', RecordingPath=path, Status='Completed'),
+    historical = root + '/Historical.ts'
+    execute('cp', path, historical)  # Recent mtime must not override an older timer end.
+    timers = [dict(Id='historical', RecordingPath=historical, Status='Completed', EndDate='2020-12-31T23:59:59Z'),
+              dict(Id='test', RecordingPath=path, Status='Completed', EndDate='2021-01-01T00:00:00Z'),
               dict(Id='outside', RecordingPath='/config/data/outside.ts', Status='Completed')]
     execute('cp', path, '/config/data/outside.ts')
     execute('sh', '-c', 'printf "%s" "$1" > /config/data/livetv/timers.json', 'fixture', json.dumps(timers))
-    config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0)
+    config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0, CompressRecordedAfter='2021-01-01T00:00:00Z')
     api(config_route, config)
     deadline = time.monotonic() + 510
     while time.monotonic() < deadline:
         rows = json.loads(api(jobs_route))
+        assert all(row['path'] != historical for row in rows), rows
         if rows:
             job, = rows
+            assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job
             assert job['path'] == path and job['state'] not in ('failed', 'replace_failed'), job
             if job['state'] == 'replaced':
                 final = path[:-3] + '.mkv'
@@ -158,6 +193,12 @@ def stage(config):
                 assert 'HI' in text, text
                 return
             if job['state'] == 'staged' and not args.replace:
+                decision = json.loads(job['decision_json'])
+                assert decision['videoDecoder'] == ('test-worker' if args.worker else 'local'), decision
+                assert decision['videoFrames'] > 0 and not decision['videoDecodeError'], decision
+                if args.stage:
+                    assert decision['audioDecodeWarnings'] > 0, decision
+                    assert decision['outputTracks'][0]['Codec'] == 'ac3' and decision['outputTracks'][0]['Packets'] > 0
                 assert job['captions'] == 'none' and json.loads(api('DvrCompression/SavedBytes')) == 0
                 assert job['worker'] == ('test-worker' if args.worker else 'local') and job['progress'] == 100, job
                 assert job['output_path'] == root + '/.Sample.compressed.mkv' and job['output_size'] > 0
@@ -191,6 +232,7 @@ try:
     assert json.loads(api(jobs_route)) == []
     config = json.loads(api(config_route))
     assert not config['Enabled'] and not config['ReplaceOriginals']
+    assert config['CompressRecordedAfter']
     assert [config[k] for k in ('DelayHours', 'HealthTimeoutHours', 'LocalFallbackHours', 'LocalThreads')] == [24, 72, 12, 2]
     if args.worker:
         connect_worker(config)
@@ -199,6 +241,8 @@ try:
     api('Users/New', dict(Name='viewer', Password=password))
     token = json.loads(api('Users/AuthenticateByName', dict(Username='viewer', Pw=password)))['AccessToken']
     assert api(jobs_route, code=True) == '403'
+    for action in ('Skip', 'Retry'):
+        assert api(jobs_route + '/1/' + action, {}, code=True) == '403'
     assert api('DvrCompression/SavedBytes', code=True) == '403'
     assert api(test_route, {}, code=True) == '403'
     print('DVR Compression integration passed')

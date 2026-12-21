@@ -18,7 +18,25 @@ public class CoreTests
             [Parsed_idet_0 @ 0x5632] Multi frame detection: TFF:    80 BFF:     5 Progressive:    10 Undetermined:     5
             """;
         Assert.Equal(Film, Idet.Parse(log));
+        Assert.Equal(new Idet(120, 40, 40, 160, 10, 20, 10), Idet.Parse(log + "\n" + log));
         Assert.Throws<InvalidDataException>(() => Idet.Parse("No frames"));
+    }
+
+    [Fact]
+    public void JellyfinFfmpeg713EmptyFirstInstanceDoesNotHideProgressiveVideo()
+    {
+        const string log = """
+            [Parsed_idet_0 @ 0x7d61c0a81a00] Repeated Fields: Neither:     0 Top:     0 Bottom:     0
+            [Parsed_idet_0 @ 0x7d61c0a81a00] Single frame detection: TFF:     0 BFF:     0 Progressive:     0 Undetermined:     0
+            [Parsed_idet_0 @ 0x7d61c0a81a00] Multi frame detection: TFF:     0 BFF:     0 Progressive:     0 Undetermined:     0
+            [Parsed_idet_0 @ 0x7d61bce0f0c0] Repeated Fields: Neither:  1791 Top:     0 Bottom:     0
+            [Parsed_idet_0 @ 0x7d61bce0f0c0] Single frame detection: TFF:     0 BFF:     0 Progressive:   853 Undetermined:   938
+            [Parsed_idet_0 @ 0x7d61bce0f0c0] Multi frame detection: TFF:     0 BFF:     0 Progressive:  1785 Undetermined:     6
+            """;
+        var sample = Idet.Parse(log);
+        Assert.Equal(new Idet(1791, 0, 0, 0, 0, 1785, 6), sample);
+        Assert.Equal(Cadence.Progressive, Idet.Decide(null, [sample]));
+        Assert.Equal(Cadence.Progressive, Idet.Decide("tt", [sample, sample, sample, sample]));
     }
 
     [Fact]
@@ -99,6 +117,41 @@ public class CoreTests
     }
 
     [Fact]
+    public void CopiedAudioDamageIsAdvisoryButVideoDecodeFailureIsFatal()
+    {
+        var audio = new CopiedTrack("ac3", 940, 30);
+        var source = new Probe(30, "mpeg2video", "tt", ["ac3"], Tracks: [audio]);
+        var output = source with { Video = "hevc", Frames = 1800, AudioDecodeWarnings = 3 };
+        Assert.True(Verification.Compare(source, output).Passed);
+        Assert.False(Verification.Compare(source, output with { VideoDecodeError = "corrupt HEVC frame" }).Passed);
+        Assert.False(Verification.Compare(source, output with { Tracks = [audio with { Packets = 0 }] }).Passed);
+        Assert.False(Verification.Compare(source, output with { Tracks = [audio with { Duration = 25 }] }).Passed);
+    }
+
+    [Fact]
+    public void SparseSubtitleTracksRetainTheirOwnCodecAndTimeline()
+    {
+        var subtitle = new CopiedTrack("dvb_subtitle", 20, 12);
+        var input = new Probe(90, "mpeg2video", "tt", [], Subtitles: 1, Tracks: [subtitle]);
+        var output = input with { Video = "hevc", Frames = 5400 };
+        Assert.True(Verification.Compare(input, output).Passed);
+        Assert.False(Verification.Compare(input, output with { Tracks = [subtitle with { Codec = "ass" }] }).Passed);
+        Assert.False(Verification.Compare(input, output with { Tracks = [subtitle with { Duration = 5 }] }).Passed);
+    }
+
+    [Theory]
+    [InlineData("pipe:0", "pipe:2")]
+    [InlineData("/recording.mkv", "pipe:1")]
+    public void StrictDecodeOnlyMapsVideo(string input, string progress)
+    {
+        var args = DecodeArguments.Video(input, 2);
+        Assert.Contains("-xerror", args);
+        Assert.Equal(new[] { "0:v:0" }, args.Select((arg, index) => (arg, index))
+            .Where(pair => pair.arg == "-map").Select(pair => args[pair.index + 1]));
+        Assert.Equal(progress, args[Array.IndexOf(args, "-progress") + 1]);
+    }
+
+    [Fact]
     public void SchemaAndRecoveryPreserveCompletedJobs()
     {
         var directory = Directory.CreateTempSubdirectory();
@@ -113,10 +166,10 @@ public class CoreTests
             jobs.Enqueue(source, null);
             var (id, _) = Assert.Single(jobs.Pending());
             Assert.Throws<InvalidOperationException>(() => jobs.Move(id, "staged"));
-            jobs.Move(id, "probing");
+            Assert.True(jobs.TryClaim(id, "local", DateTime.UnixEpoch));
             jobs.Recover();
             Assert.Single(jobs.Pending());
-            jobs.Move(id, "probing");
+            Assert.True(jobs.TryClaim(id, "local", DateTime.UnixEpoch));
             jobs.Move(id, "encoding", cadence: Cadence.Mixed, decision: "{}");
             jobs.Move(id, "verifying");
             jobs.Move(id, "staged", output: ".recording.compressed.mkv", bytes: 70);

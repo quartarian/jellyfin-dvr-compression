@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.3.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
+Version 0.3.3.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -30,6 +30,7 @@ The server needs write access to the recording directories and its data director
 |---|---:|---|
 | Enable compression | Off | Start discovery and dispatch one job per available worker. |
 | Replace originals | Off | Publish verified MKVs and remove the original TS. Leave off for dry runs. |
+| Compress recordings that finished after | First launch | Inclusive cutoff, shown in your local time and stored in UTC. Move it earlier to backfill. |
 | Delay | 24 h | Minimum age since the `.ts` file's last write. |
 | Recording Health timeout | 72 h | Maximum age since last write to wait for a decode scan, even for damaged media. No wait if the reports database is absent. |
 | Local fallback | 12 h | Continuous outage required before starting a local job. With no enabled workers, local-only mode starts immediately. |
@@ -38,7 +39,10 @@ The server needs write access to the recording directories and its data director
 Every five minutes while idle, the plugin checks completed built-in DVR timers in
 `<DataPath>/livetv/timers.json`. Jellyfin 10.11.6 omits completed timers from the live API.
 Only `.ts` files under current DVR roots with matching size and modification time across
-two scans qualify. Existing completed timers can qualify on first enable. The live API
+two scans qualify. The cutoff also applies to previously queued jobs. It uses the timer's
+`EndDate`, falling back to file modification time, and initializes on the first startup
+after install or upgrade from a version without a cutoff. Eligible jobs run newest first.
+The live API
 and session manager are checked every 15 seconds during work; playback, recording or
 disabling compression interrupts encoding and queues it for a fresh attempt. If publication
 has begun, interruption leaves the original in place and records a replacement failure.
@@ -79,11 +83,18 @@ it and renames it atomically. Allow space for two compressed copies during remux
 Four 60-second `idet` samples guide progressive passthrough, double-rate deinterlacing,
 or inverse telecine. Mixed material uses double-rate deinterlacing. The profile uses
 x265 medium CRF 21, copying audio, subtitle streams, metadata and chapters. Local FFmpeg runs at idle priority.
-After a full video/audio decode check and duration, codec, track and frame checks,
+After a strict video decode and duration, codec, track and frame checks,
 `.Example.partial.mkv` becomes `.Example.compressed.mkv` beside `Example.ts`.
+For SSH jobs, the server streams the indexed MKV back to the encoding worker for this
+decode, falling back to local verification if the worker is unavailable. A video decode
+failure rejects the job. Copied audio and subtitles are checked by codec, stream count,
+packet presence and packet time span. The separate audio-only decode is diagnostic:
+`decision_json.audioDecodeWarnings` counts warning/error log lines, not damaged frames.
+Pre-existing broadcast audio damage alone does not prevent staging or replacement.
 Interrupted local copies are retained as `.Example.interrupted-<id>.mkv`. A failed or abruptly
 stopped job may leave a partial file. Existing staging files are never overwritten;
-inspect and clean up unused copies manually. Failed jobs are not automatically retried.
+inspect and clean up unused copies manually. **Skip** excludes a queued job. **Retry**
+resets attempts on failed or skipped jobs; normal eligibility checks still apply.
 
 FFmpeg's local `movie` source exposes MPEG-2 A/53 side data via `[out0+subcc]`. A full
 pass catches captions that begin after the initial probe. The plugin normalizes video
@@ -137,6 +148,7 @@ access to Alpine packages; no SSH ports are published.
 `--replace` builds a real Jellyfin library, injects a synthetic CC1 pop-on caption into
 MPEG-2 picture user data and marks the recording played. It checks that the new MKV
 contains the caption text, the original is gone, the new item is played, and reported
-savings match the sizes. `--stage` and `--worker` exercise the no-caption dry-run path.
+savings match the sizes. `--stage` damages one AC-3 frame and checks that the warning
+is recorded without rejecting the copy. `--worker` checks that video verification runs remotely.
 
 License: [GPL-3.0](LICENSE).

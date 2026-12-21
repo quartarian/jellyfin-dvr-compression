@@ -97,7 +97,19 @@ internal sealed class RemoteEncoder(IApplicationPaths paths)
         }
     }
 
-    private static async Task Transfer(SshClient client, SshCommand command, Stream source, Stream destination,
+    public async Task<long> DecodeVideo(Worker worker, string path, CancellationToken ct)
+    {
+        using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 131072,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var key = LoadKey(worker.PrivateKeyPath);
+        using var client = Client(worker, key);
+        await client.ConnectAsync(ct);
+        var args = DecodeArguments.Video("pipe:0", Math.Clamp(worker.Threads, 1, 256));
+        using var command = client.CreateCommand(WorkerProtocol.Command(worker.FfmpegPath, args));
+        return await Transfer(client, command, source, Stream.Null, _ => { }, ct);
+    }
+
+    private static async Task<long> Transfer(SshClient client, SshCommand command, Stream source, Stream destination,
         Action<string> report, CancellationToken ct)
     {
         var limit = TimeSpan.FromMinutes(10);
@@ -120,12 +132,12 @@ internal sealed class RemoteEncoder(IApplicationPaths paths)
         }
 
         var tail = new StringBuilder();
+        long lastFrame = 0;
         async Task Diagnostics()
         {
             using var reader = new StreamReader(command.ExtendedOutputStream);
             var buffer = new char[4096];
             var line = new StringBuilder();
-            long lastFrame = 0;
             int count;
             while ((count = await reader.ReadAsync(buffer.AsMemory(), token)) > 0)
             {
@@ -163,7 +175,9 @@ internal sealed class RemoteEncoder(IApplicationPaths paths)
                 await done;
             }
             token.ThrowIfCancellationRequested();
-            if (command.ExitStatus != 0) throw new IOException($"FFmpeg exited {command.ExitStatus}: {tail}");
+            if (command.ExitStatus == null) throw new IOException("Worker disconnected without an exit status");
+            if (command.ExitStatus != 0) throw new InvalidDataException($"FFmpeg exited {command.ExitStatus}: {tail}");
+            return lastFrame;
         }
         catch (Exception ex)
         {
@@ -171,7 +185,7 @@ internal sealed class RemoteEncoder(IApplicationPaths paths)
             await stop.CancelAsync();
             try { await Task.WhenAll(pumps); } catch (Exception) { /* preserve first failure */ }
             ct.ThrowIfCancellationRequested();
-            if (stalled) throw new TimeoutException("Remote encode stalled for ten minutes", ex);
+            if (stalled) throw new TimeoutException("Remote FFmpeg stalled for ten minutes", ex);
             throw;
         }
     }

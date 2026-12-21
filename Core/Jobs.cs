@@ -144,19 +144,20 @@ internal sealed class Jobs(string file)
         cmd.ExecuteNonQuery();
     }
 
-    public void Enqueue(Source source, string? itemId)
+    public void Enqueue(Source source, string? itemId, DateTime? recordedEnd = null)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             INSERT INTO jobs(item_id,path,size,mtime,recorded_end) VALUES($item,$path,$size,$mtime,$end)
-            ON CONFLICT(path,size,mtime) DO NOTHING
+            ON CONFLICT(path,size,mtime) DO UPDATE SET recorded_end=excluded.recorded_end
+            WHERE jobs.state='queued' AND jobs.recorded_end<>excluded.recorded_end
             """;
         cmd.Parameters.AddWithValue("$item", (object?)itemId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$path", source.Path);
         cmd.Parameters.AddWithValue("$size", source.Size);
         cmd.Parameters.AddWithValue("$mtime", source.Mtime);
-        cmd.Parameters.AddWithValue("$end", new DateTime(source.Mtime, DateTimeKind.Utc).ToString("O"));
+        cmd.Parameters.AddWithValue("$end", (recordedEnd ?? new DateTime(source.Mtime, DateTimeKind.Utc)).ToString("O"));
         cmd.ExecuteNonQuery();
     }
 
@@ -164,11 +165,46 @@ internal sealed class Jobs(string file)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT job_id,path,size,mtime FROM jobs WHERE state='queued' ORDER BY job_id";
+        cmd.CommandText = "SELECT job_id,path,size,mtime FROM jobs WHERE state='queued' ORDER BY recorded_end DESC,job_id";
         using var r = cmd.ExecuteReader();
         var result = new List<(long, Source)>();
         while (r.Read()) result.Add((r.GetInt64(0), new Source(r.GetString(1), r.GetInt64(2), r.GetInt64(3))));
         return result;
+    }
+
+    // Skip and dispatch are competing conditional writes. A stale scheduler snapshot
+    // must not start a skipped job or throw and cancel unrelated workers.
+    public bool TryClaim(long id, string worker, DateTime cutoff)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            UPDATE jobs SET state='probing',worker=$worker,attempts=attempts+1,error=NULL,updated_at=CURRENT_TIMESTAMP
+            WHERE job_id=$id AND state='queued' AND recorded_end >= $cutoff
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$worker", worker);
+        cmd.Parameters.AddWithValue("$cutoff", cutoff.ToString("O"));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    public bool Skip(long id) => AdminUpdate(id, """
+        UPDATE jobs SET state='skipped',error='Skipped by administrator',updated_at=CURRENT_TIMESTAMP
+        WHERE job_id=$id AND state='queued'
+        """);
+
+    public bool Retry(long id) => AdminUpdate(id, """
+        UPDATE jobs SET state='queued',attempts=0,error=NULL,worker=NULL,updated_at=CURRENT_TIMESTAMP
+        WHERE job_id=$id AND state IN ('failed','skipped')
+        """);
+
+    private bool AdminUpdate(long id, string sql)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteNonQuery() == 1;
     }
 
     public HashSet<Source> AlreadyHandled()
@@ -183,20 +219,19 @@ internal sealed class Jobs(string file)
     }
 
     public void Move(long id, string state, string? error = null, Cadence? cadence = null,
-        string? decision = null, string? output = null, long? bytes = null, string? worker = null,
+        string? decision = null, string? output = null, long? bytes = null,
         string? captions = null, string? fingerprint = null, string? outputHash = null, string? newItemId = null)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             UPDATE jobs SET state=$next, updated_at=CURRENT_TIMESTAMP, error=$error,
-                attempts=attempts+($next='probing'), worker=coalesce($worker,worker,'local'),
                 cadence=coalesce($cadence,cadence), decision_json=coalesce($decision,decision_json),
                 output_path=coalesce($output,output_path), output_size=coalesce($bytes,output_size),
                 captions=coalesce($captions,captions), fingerprint=coalesce($fingerprint,fingerprint),
                 output_hash=coalesce($hash,output_hash), new_item_id=coalesce($newItem,new_item_id)
             WHERE job_id=$id AND (
-                (state='queued' AND $next IN ('probing','skipped','cancelled')) OR
+                (state='queued' AND $next='cancelled') OR
                 (state='probing' AND $next='encoding') OR
                 (state='encoding' AND $next='verifying') OR
                 (state='verifying' AND $next='staged') OR
@@ -207,7 +242,6 @@ internal sealed class Jobs(string file)
             """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$next", state);
-        cmd.Parameters.AddWithValue("$worker", (object?)worker ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$error", (object?)error ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$cadence", (object?)cadence?.ToString() ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$decision", (object?)decision ?? DBNull.Value);
