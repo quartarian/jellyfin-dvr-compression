@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DVR Compression</title></head>
+<body>
+<div id="DvrCompressionPage" data-role="page" class="page type-interior pluginConfigurationPage">
+  <div data-role="content"><div class="content-primary">
+    <h1>DVR Compression</h1>
+    <p>Dry run only. Verified copies stay next to the original recordings and use additional disk space.</p>
+    <form>
+      <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" name="Enabled"><span>Enable compression</span></label></div>
+      <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" name="ReplaceOriginals"><span>Replace originals (inactive until milestone 3)</span></label></div>
+      <div class="inputContainer"><label>Delay after recording (hours)<input is="emby-input" type="number" name="DelayHours" required min="0"></label></div>
+      <div class="inputContainer"><label>Recording Health timeout after recording (hours)<input is="emby-input" type="number" name="HealthTimeoutHours" required min="0"></label></div>
+      <div class="inputContainer"><label>Local fallback after (hours, reserved for remote workers)<input is="emby-input" type="number" name="LocalFallbackHours" required min="0"></label></div>
+      <div class="inputContainer"><label>Local threads<input is="emby-input" type="number" name="LocalThreads" min="1" max="256" required></label></div>
+      <button is="emby-button" class="raised button-submit block" type="submit" disabled>Save</button>
+    </form>
+    <p role="status"></p>
+    <h2>Recent jobs</h2>
+    <button is="emby-button" class="raised" type="button" id="refreshCompression">Refresh</button>
+    <div style="overflow:auto">
+      <table style="border-spacing:1em;text-align:left">
+        <thead><tr><th>Recording</th><th>State</th><th>Cadence</th><th>Source bytes</th><th>Output bytes</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div></div>
+  <script type="text/javascript">
+  /* app.js */
+  </script>
+</div>
+</body>
+</html>

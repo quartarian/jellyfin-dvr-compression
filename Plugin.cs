@@ -1,0 +1,63 @@
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Common.Plugins;
+using MediaBrowser.Controller;
+using MediaBrowser.Controller.Plugins;
+using MediaBrowser.Model.Plugins;
+using MediaBrowser.Model.Serialization;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Jellyfin.Plugin.DvrCompression;
+
+public sealed class CompressionConfig : BasePluginConfiguration
+{
+    public bool Enabled { get; set; }
+    public bool ReplaceOriginals { get; set; }
+    public int DelayHours { get; set; } = 24;
+    public int HealthTimeoutHours { get; set; } = 72;
+    public int LocalFallbackHours { get; set; } = 12;
+    public int LocalThreads { get; set; } = 2;
+}
+
+public sealed class Plugin : BasePlugin<CompressionConfig>, IHasWebPages
+{
+    internal static Plugin? Instance { get; private set; }
+
+    public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer) => Instance = this;
+    public override string Name => "DVR Compression";
+    public override Guid Id => new("2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49");
+    public override string Description => "Encode and verify local HEVC staging copies of DVR recordings.";
+
+    public IEnumerable<PluginPageInfo> GetPages() =>
+    [
+        new PluginPageInfo
+        {
+            Name = "DvrCompression", DisplayName = Name, MenuIcon = "compress", EnableInMainMenu = true,
+            EmbeddedResourcePath = "Jellyfin.Plugin.DvrCompression.dashboard.html"
+        }
+    ];
+}
+
+public sealed class Registration : IPluginServiceRegistrator
+{
+    public void RegisterServices(IServiceCollection services, IServerApplicationHost host)
+    {
+        services.AddSingleton(sp => new Jobs(Path.Combine(sp.GetRequiredService<IApplicationPaths>().DataPath,
+            "dvr-compression", "jobs.db")));
+        services.AddHostedService<CompressionService>();
+    }
+}
+
+[ApiController]
+[Route("DvrCompression")]
+[Authorize(Policy = "RequiresElevation")]
+public sealed class CompressionController(IServiceProvider services) : ControllerBase
+{
+    [HttpGet("Jobs")]
+    public IActionResult GetJobs()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return Ok(services.GetRequiredService<Jobs>().Recent());
+    }
+}
