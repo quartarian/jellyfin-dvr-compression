@@ -16,10 +16,14 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         // the opening packets; full caption extraction and packet spans are separate.
         var result = await Run(encoder.ProbePath, ["-v", "error", "-analyze_frames", "-read_intervals", "%+#128",
             "-threads", _count, "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,field_order,closed_captions", "-of", "json", path], ct);
+            "format=duration:stream=index,codec_type,codec_name,field_order,closed_captions,r_frame_rate,avg_frame_rate",
+            "-of", "json", path], ct);
         using var json = JsonDocument.Parse(result.Text);
         var streams = json.RootElement.GetProperty("streams").EnumerateArray().ToArray();
         var video = streams.First(s => s.GetProperty("codec_type").GetString() == "video");
+        double Rate(string field) => video.TryGetProperty(field, out var value) ? Probe.Rate(value.GetString()) : 0;
+        var rate = Rate("r_frame_rate");
+        if (rate == 0) rate = Rate("avg_frame_rate");
         var audio = streams.Where(s => s.GetProperty("codec_type").GetString() == "audio")
             .Select(s => s.GetProperty("codec_name").GetString()!).ToArray();
         var duration = double.Parse(json.RootElement.GetProperty("format").GetProperty("duration").GetString()!,
@@ -29,25 +33,28 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         var copied = streams.Where(s => s.GetProperty("codec_type").GetString() == "audio")
             .Concat(streams.Where(s => s.GetProperty("codec_type").GetString() == "subtitle")).ToArray();
         var packets = copied.ToDictionary(s => s.GetProperty("index").GetInt32(), _ => new PacketSpan());
-        if (packets.Count > 0)
-        {
-            // Matroska stream.duration is frequently absent. Measure each track's
-            // own packet span, not the container duration (especially for sparse subtitles).
-            await Run(encoder.ProbePath, ["-v", "error", "-show_packets", "-show_entries",
-                "packet=stream_index,pts_time,duration_time:packet_side_data=", "-of", "csv=p=0", path], ct,
-                packet: line =>
-                {
-                    var fields = line.Split(',', 4);
-                    if (fields.Length >= 3 && int.TryParse(fields[0], out var index) &&
-                        packets.TryGetValue(index, out var span)) span.Add(fields[1], fields[2]);
-                });
-        }
+        var picture = new PacketSpan();
+        packets.Add(video.GetProperty("index").GetInt32(), picture);
+        // Matroska stream.duration is frequently absent. Long audio can mask
+        // truncated video, so measure the picture timeline in the same pass.
+        await Run(encoder.ProbePath, ["-v", "error", "-show_packets", "-show_entries",
+            "packet=stream_index,pts_time,duration_time:packet_side_data=", "-of", "csv=p=0", path], ct,
+            packet: line =>
+            {
+                var fields = line.Split(',', 4);
+                if (fields.Length >= 3 && int.TryParse(fields[0], out var index) &&
+                    packets.TryGetValue(index, out var span)) span.Add(fields[1], fields[2]);
+            });
+        var videoDuration = picture.Track("video").Duration;
+        if (videoDuration == null || !double.IsFinite(videoDuration.Value))
+            throw new InvalidDataException("Cannot verify video packet duration");
         return new(duration, video.GetProperty("codec_name").GetString()!,
-            video.TryGetProperty("field_order", out var field) ? field.GetString() : null, audio,
+            video.TryGetProperty("field_order", out var field) ? field.GetString() : null, audio, rate,
             ClosedCaptions: video.TryGetProperty("closed_captions", out var cc) && cc.GetInt32() == 1,
             Subtitles: streams.Count(s => s.GetProperty("codec_type").GetString() == "subtitle"),
             SubRip: streams.Count(s => s.TryGetProperty("codec_name", out var codec) && codec.GetString() == "subrip"),
-            Tracks: copied.Select(s => packets[s.GetProperty("index").GetInt32()].Track(s.GetProperty("codec_name").GetString()!)).ToArray());
+            Tracks: copied.Select(s => packets[s.GetProperty("index").GetInt32()].Track(s.GetProperty("codec_name").GetString()!)).ToArray(),
+            VideoDuration: videoDuration);
     }
 
     private sealed class PacketSpan
@@ -89,8 +96,8 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         return samples;
     }
 
-    public Task Encode(string path, string output, Cadence cadence, Action<string> report, CancellationToken ct) =>
-        Run(encoder.EncoderPath, EncoderArguments.Build(path, output, cadence, threads), ct, report);
+    public Task Encode(string path, string output, Cadence cadence, Action<string> report, CancellationToken ct, bool embedCaptions) =>
+        Run(encoder.EncoderPath, EncoderArguments.Build(path, output, cadence, threads, embedCaptions: embedCaptions), ct, report);
 
     public async Task<bool> ExtractCaptions(string path, string srt, CancellationToken ct)
     {
@@ -155,6 +162,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, stall.Token);
         long frames = 0;
         long audioTime = 0;
+        bool filterFailure = false;
 
         async Task<string> Drain(StreamReader reader, bool stdout)
         {
@@ -168,6 +176,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
                     continue;
                 }
                 if (!stdout) diagnostic?.Invoke(line);
+                if (!stdout && line.Contains(EncoderError.FilterFailure, StringComparison.OrdinalIgnoreCase)) filterFailure = true;
                 if (stdout && diagnostic != null && line.StartsWith("out_time_us=", StringComparison.Ordinal) &&
                     long.TryParse(line.AsSpan(12), out var time) && time > audioTime)
                 {
@@ -212,6 +221,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         }
 
         var log = await stderr;
+        if (filterFailure) throw new InvalidDataException(EncoderError.Exit(process.ExitCode, true));
         if (process.ExitCode != 0)
             throw new InvalidDataException($"{executable} exited {process.ExitCode}: {log[Math.Max(0, log.Length - 2048)..]}");
         return (await stdout, frames);

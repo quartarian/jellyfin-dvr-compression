@@ -44,9 +44,12 @@ internal sealed record Idet(int Neither, int Top, int Bottom, int Tff, int Bff, 
         };
     }
 
-    public static Cadence Decide(string? fieldOrder, IReadOnlyList<Idet> samples)
+    public static Cadence Decide(string? fieldOrder, IReadOnlyList<Idet> samples, double frameRate = 0)
     {
         bool progressive = string.Equals(fieldOrder, "progressive", StringComparison.OrdinalIgnoreCase);
+        // Broadcast 720p is 50/60 full frames a second and cannot be interlaced. Damage or noise in
+        // one idet sample must not send it through bwdif, which would double it to 120 fps.
+        if (progressive && frameRate >= 48) return Cadence.Progressive;
         if (samples.Count == 0) return progressive ? Cadence.Progressive : Cadence.Mixed;
         var first = samples[0].Classify();
         foreach (var sample in samples)
@@ -62,7 +65,10 @@ internal sealed record Idet(int Neither, int Top, int Bottom, int Tff, int Bff, 
 
 internal static class EncoderArguments
 {
-    public static List<string> Build(string input, string output, Cadence cadence, int threads, string? progress = null)
+    public const string CaptionWarning = "captions not embedded: damaged caption data";
+
+    public static List<string> Build(string input, string output, Cadence cadence, int threads, string? progress = null,
+        bool embedCaptions = true)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(threads, 1);
         var count = threads.ToString(CultureInfo.InvariantCulture);
@@ -78,7 +84,7 @@ internal static class EncoderArguments
         };
         if (filter != null) args.AddRange(["-vf", filter]);
         args.AddRange(["-c:v", "libx265", "-preset", "medium", "-crf", "21", "-pix_fmt", "yuv420p",
-            "-x265-params", "pools=" + count, "-a53cc", "1", "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
+            "-x265-params", "pools=" + count, "-a53cc", embedCaptions ? "1" : "0", "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
             "-progress", progress ?? (output == "pipe:1" ? "pipe:2" : "pipe:1"), "-f", "matroska", output]);
         return args;
     }
@@ -86,15 +92,41 @@ internal static class EncoderArguments
 
 internal sealed record CopiedTrack(string Codec, long Packets, double? Duration);
 
-internal sealed record Probe(double Duration, string Video, string? FieldOrder, string[] Audio, long Frames = 0,
+internal sealed record Probe(double Duration, string Video, string? FieldOrder, string[] Audio, double FrameRate, long Frames = 0,
     bool ClosedCaptions = false, int Subtitles = 0, int SubRip = 0, CopiedTrack[]? Tracks = null,
-    int AudioDecodeWarnings = 0, string? VideoDecodeError = null);
+    int AudioDecodeWarnings = 0, string? VideoDecodeError = null, double? VideoDuration = null)
+{
+    public static double Rate(string? fraction)
+    {
+        if (fraction?.Split('/') is [var n, var d] &&
+            int.TryParse(n, CultureInfo.InvariantCulture, out int numerator) && numerator > 0 &&
+            int.TryParse(d, CultureInfo.InvariantCulture, out int denominator) && denominator > 0)
+            return (double)numerator / denominator;
+        return 0;
+    }
+
+    public double ExpectedFrames(Cadence cadence) => Duration * FrameRate * (cadence switch
+    {
+        Cadence.Progressive => 1.0,
+        Cadence.Telecine => 0.8, // decimate drops one per five
+        _ => 2.0 // bwdif=send_field for mixed and interlaced
+    });
+}
+
+internal static class EncoderError
+{
+    public const string FilterFailure = "Error reinitializing filters";
+    public static string Exit(int status, bool filterFailure) => filterFailure
+        ? $"FFmpeg: {FilterFailure} (exit {status}); original kept"
+        : $"FFmpeg exited with status {status}";
+}
 
 internal static class DecodeArguments
 {
     public static string[] Video(string input, int threads, bool verbose = false) =>
         ["-nostdin", "-v", verbose ? "verbose" : "error", "-nostats", "-xerror", "-threads", threads.ToString(CultureInfo.InvariantCulture),
-         "-an", "-sn", "-i", input, "-map", "0:v:0", "-progress", input == "pipe:0" ? "pipe:2" : "pipe:1",
+         "-an", "-sn", "-i", input, "-map", "0:v:0", "-fps_mode", "passthrough",
+         "-progress", input == "pipe:0" ? "pipe:2" : "pipe:1",
          "-f", "null", "-"];
 }
 
@@ -102,7 +134,7 @@ internal sealed record Verification(IReadOnlyList<string> Reasons)
 {
     public bool Passed => Reasons.Count == 0;
 
-    public static Verification Compare(Probe source, Probe output, bool extracted = false)
+    public static Verification Compare(Probe source, Probe output, bool extracted = false, Cadence cadence = Cadence.Progressive)
     {
         var reasons = new List<string>();
         if (!double.IsFinite(source.Duration) || !double.IsFinite(output.Duration) ||
@@ -110,8 +142,20 @@ internal sealed record Verification(IReadOnlyList<string> Reasons)
             Math.Abs(output.Duration - source.Duration) > Math.Max(1, source.Duration * .005))
             reasons.Add($"Invalid or mismatched duration: {source.Duration}s → {output.Duration}s");
         if (output.Video != "hevc") reasons.Add("Expected HEVC video");
+        if (source.VideoDuration is double span && (output.VideoDuration is not double actualVideo ||
+            !double.IsFinite(actualVideo) || actualVideo < span - Math.Max(1, span * .005)))
+            reasons.Add("Video packet timeline is shorter than the source");
         if (output.VideoDecodeError != null) reasons.Add("Video decode failed: " + output.VideoDecodeError);
         else if (output.Frames <= 0) reasons.Add("No decoded video frames");
+        else
+        {
+            // A file can have valid end timestamps and full audio despite large
+            // gaps in the picture. Allow 10% for moderate broadcast damage.
+            var expected = source.ExpectedFrames(cadence);
+            if (!double.IsFinite(expected) || expected <= 0) reasons.Add("Cannot verify source frame rate");
+            else if (output.Frames < expected * .90)
+                reasons.Add($"Too few decoded frames: {output.Frames} of approximately {expected:F0} expected");
+        }
         if (output.Subtitles != source.Subtitles + (extracted ? 1 : 0) ||
             (extracted && output.SubRip <= source.SubRip)) reasons.Add("Missing subtitle or extracted caption track");
         if (source.ClosedCaptions && !output.ClosedCaptions && !extracted)

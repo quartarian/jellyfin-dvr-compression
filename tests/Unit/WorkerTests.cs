@@ -132,8 +132,51 @@ public class WorkerTests
         Assert.Equal(new[] { "z13#1", "z13#2" }, Slots(true).Select(s => s.Name));
     }
 
+    [Theory]
+    [InlineData(null, "ABRT", true, "AbnormalExit")]
+    [InlineData(null, "SEGV", false, "AbnormalExit")]
+    [InlineData(null, null, true, "AbnormalExit")]
+    [InlineData(null, null, false, "Transfer")]
+    [InlineData(0, null, true, "Transfer")]
+    [InlineData(222, null, true, "NonzeroExit")]
+    [InlineData(218, null, false, "NonzeroExit")]
+    public void ExitReportTakesPriorityOverFailedStdin(int? status, string? signal, bool closed, string expected)
+    {
+        Assert.Equal(expected, WorkerProtocol.Classify(status, signal, closed).ToString());
+    }
+
     [Fact]
-    public void WorkerLossStopsAfterThirdAttempt()
+    public void InterruptedCaptionRetryKeepsModeAndRefundsOnlyUnfinishedAttempt()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var jobs = new Jobs(Path.Combine(dir.FullName, "test.db"));
+            jobs.Initialize();
+            jobs.Enqueue(new Source("bad.ts", 100, 1), null);
+            var id = Assert.Single(jobs.Pending()).Id;
+            Assert.True(jobs.TryClaim(id, "remote", DateTime.MinValue, out var retry));
+            Assert.False(retry);
+            jobs.Move(id, "encoding", decision: "{}");
+            Assert.True(jobs.StartCaptionRetry(id));
+            Assert.False(jobs.StartCaptionRetry(id));
+            jobs.Move(id, "queued", "Worker unavailable");
+            Assert.Equal(1L, Assert.Single(jobs.Recent())["attempts"]);
+            Assert.True(jobs.TryClaim(id, "remote", DateTime.MinValue, out retry));
+            Assert.True(retry);
+            jobs.Move(id, "encoding");
+            Assert.False(jobs.StartCaptionRetry(id));
+            jobs.Move(id, "failed", "FFmpeg killed by ABRT");
+            Assert.Equal(2L, Assert.Single(jobs.Recent())["attempts"]);
+            Assert.True(jobs.Retry(id));
+            Assert.True(jobs.TryClaim(id, "remote", DateTime.MinValue, out retry));
+            Assert.False(retry);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void OnlyOwnTransferFailuresCountTowardThreeAttempts()
     {
         var dir = Directory.CreateTempSubdirectory();
         try
@@ -144,6 +187,14 @@ public class WorkerTests
             for (int attempt = 1; attempt <= 3; attempt++)
             {
                 var job = Assert.Single(jobs.Pending());
+                foreach (var phase in new[] { "probing", "encoding", "verifying" })
+                {
+                    Assert.True(jobs.TryClaim(job.Id, "remote", DateTime.MinValue));
+                    if (phase != "probing") jobs.Move(job.Id, "encoding");
+                    if (phase == "verifying") jobs.Move(job.Id, "verifying");
+                    jobs.Move(job.Id, "queued", phase == "probing" ? "Playback" : "Worker unavailable");
+                    Assert.Equal(attempt - 1L, Assert.Single(jobs.Recent())["attempts"]);
+                }
                 Assert.True(jobs.TryClaim(job.Id, "remote", DateTime.MinValue));
                 if (attempt > 1)
                 {
@@ -152,7 +203,7 @@ public class WorkerTests
                     Assert.Equal(35, Assert.Single(jobs.Recent())["progress"]);
                 }
                 if (attempt == 3) jobs.Move(job.Id, "verifying");
-                jobs.WorkerLost(job.Id, "Connection lost");
+                jobs.TransferFailed(job.Id, "Connection lost");
             }
             Assert.Empty(jobs.Pending());
             var row = Assert.Single(jobs.Recent());

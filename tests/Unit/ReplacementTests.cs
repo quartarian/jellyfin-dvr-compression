@@ -119,7 +119,7 @@ public class ReplacementTests
     [Fact]
     public void CaptionsRequireAnAdditionalSubRipStream()
     {
-        var source = new Probe(30, "mpeg2video", "tt", [], ClosedCaptions: true, Subtitles: 1, SubRip: 1);
+        var source = new Probe(30, "mpeg2video", "tt", [], 20, ClosedCaptions: true, Subtitles: 1, SubRip: 1);
         var output = source with { Frames = 600, Video = "hevc", ClosedCaptions = false };
         Assert.False(Verification.Compare(source, output).Passed);
         Assert.False(Verification.Compare(source, output, true).Passed);

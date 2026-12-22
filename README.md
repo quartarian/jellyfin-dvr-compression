@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.6.0.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
+Version 0.6.2.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -73,8 +73,18 @@ Worker health checks, shutdown and disable still apply during playback.
 Slots fill in worker list order. A pinned connection and `ffmpeg -version` are checked
 every five minutes while enabled. Busy workers still count as online. The outage timer
 starts at the first failed health cycle and resets on recovery or server restart.
-Worker loss cancels all its slots, deletes transfer partials, invalidates cached health and
-queues new attempts for the next scan. A loss on the third attempt marks the job failed.
+An interrupted SSH encode triggers a fresh pinned connection and `ffmpeg -version`
+check before the plugin declares a worker outage. Only a failed check cancels sibling
+slots. Playback, recording, shutdown and worker-loss interruptions refund the current
+attempt. A job's own transfer failures on a reachable worker count toward three tries,
+with requeue on the next discovery scan. Existing failed rows need **Retry**.
+
+If remote FFmpeg dies by signal or closes without an exit status on a healthy worker,
+the plugin retries just that recording once with `-a53cc 0`, within the attempt budget.
+It records `captions not embedded: damaged caption data` in the captions column and
+`decision_json.captionWarning`. Extracted SRT is still muxed and verified. A second
+crash or a nonzero exit (including filter reinitialization errors) fails the job and
+keeps the TS. The retry mode survives interruption in the existing v3 database.
 
 Probing and `idet` stay local so seeking needs no extra network transfers. SSH.NET streams
 the read-only source into FFmpeg stdin and receives Matroska on stdout, with progress on
@@ -102,6 +112,11 @@ or inverse telecine. Mixed material uses double-rate deinterlacing. The profile 
 x265 medium CRF 21, copying audio, subtitle streams, metadata and chapters. Local FFmpeg runs at idle priority.
 After a strict video decode and duration, codec, track and frame checks,
 `.Example.partial.mkv` becomes `.Example.compressed.mkv` beside `Example.ts`.
+Video packet duration is checked separately so full-length audio cannot mask a short
+picture. The decoded count must reach 90% of source duration × source frame rate,
+adjusted for progressive (1×), inverse telecine (0.8×) or field-rate deinterlacing
+(2×). Missing rate or video timing fails verification. The 10% allowance accommodates
+moderate broadcast damage; matching end timestamps alone cannot pass the check.
 For SSH jobs, the server streams the indexed MKV back to the encoding worker for this
 decode. After a transport failure it rechecks worker health and retries once on a fresh
 connection before falling back locally. An abnormal close without a numeric exit status
@@ -181,8 +196,9 @@ access to Debian packages; no SSH ports are published.
 MPEG-2 picture user data and marks the recording played. It checks that the new MKV
 contains the caption text, the original is gone, the new item is played, and reported
 savings match the sizes. `--stage` damages one AC-3 frame and checks that the warning
-is recorded without rejecting the copy. `--worker` gates two remote encodes on each
-other to verify overlap, then checks both staged outputs and remote video verification.
+is recorded without rejecting the copy. `--worker` injects SIGABRT during a sibling
+encode, checks that the sibling stages on its first run, verifies SRT on the recovered
+job, and checks a persistent crash and a filter error both leave originals intact.
 Combine `--worker --replace` to report playback of another library item during a slowed
 remote encode. The test checks that the TS remains intact through staging and that
 replacement finishes on the first attempt after playback stops.

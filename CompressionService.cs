@@ -154,11 +154,11 @@ internal sealed class CompressionService(
                         while (_eligible.TryDequeue(out var job))
                         {
                             if (Config is not { Enabled: true, CompressRecordedAfter: { } cutoff } current) break;
-                            if (!jobs.TryClaim(job.Id, slot.Name, cutoff)) continue;
+                            if (!jobs.TryClaim(job.Id, slot.Name, cutoff, out var captionRetry)) continue;
                             var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, outage?.Token ?? default);
                             var item = new Running(slot, stop);
                             running.Add(slot.Name, item);
-                            item.Work = ProcessJob(job.Id, job.Source, current, item, outage, stop.Token);
+                            item.Work = ProcessJob(job.Id, job.Source, current, item, outage, captionRetry, stop.Token);
                             break;
                         }
                     }
@@ -340,7 +340,7 @@ internal sealed class CompressionService(
     }
 
     private async Task ProcessJob(long id, Source source, CompressionConfig settings, Running running,
-        CancellationTokenSource? outage, CancellationToken ct)
+        CancellationTokenSource? outage, bool captionRetry, CancellationToken ct)
     {
         var slot = running.Slot;
         var path = source.Path;
@@ -363,13 +363,14 @@ internal sealed class CompressionService(
             var input = await runner.ProbeAsync(path, ct);
             if (await Busy(ct)) running.OnBusy();
             var samples = await runner.Sample(path, input.Duration, ct);
-            var cadence = Idet.Decide(input.FieldOrder, samples);
+            var cadence = Idet.Decide(input.FieldOrder, samples, input.FrameRate);
             if (await Busy(ct)) running.OnBusy();
             var extracted = await runner.ExtractCaptions(path, srt, ct);
-            var captions = extracted ? "SRT extracted" : input.ClosedCaptions ? "A/53 only" : "none";
+            string? captionWarning = captionRetry ? EncoderArguments.CaptionWarning : null;
+            var captions = captionWarning ?? (extracted ? "SRT extracted" : input.ClosedCaptions ? "A/53 only" : "none");
             if (await Busy(ct)) running.OnBusy();
             running.BeginEncoding(() => jobs.Move(id, "encoding", cadence: cadence,
-                decision: JsonSerializer.Serialize(new { input, samples, fingerprint }),
+                decision: JsonSerializer.Serialize(new { input, samples, fingerprint, captionWarning }),
                 output: partial, captions: captions, fingerprint: fingerprint));
             jobs.Log(id, $"{cadence}; captions: {captions}; worker: {slot.Name}");
             void Report(string line)
@@ -379,12 +380,22 @@ internal sealed class CompressionService(
 
             if (slot.Remote is { } worker)
             {
-                await remote.Encode(worker, path, partial, cadence, Report, ct);
+                try
+                {
+                    await remote.Encode(worker, path, partial, cadence, Report, ct, embedCaptions: !captionRetry);
+                }
+                catch (AbnormalExit ex) when (!captionRetry)
+                {
+                    if (!jobs.StartCaptionRetry(id)) throw;
+                    captionWarning = EncoderArguments.CaptionWarning;
+                    jobs.Log(id, $"{ex.Message}; retrying once: {captionWarning}");
+                    await remote.Encode(worker, path, partial, cadence, Report, ct, embedCaptions: false);
+                }
             }
             else
             {
                 localStarted = true;
-                await runner.Encode(path, partial, cadence, Report, ct);
+                await runner.Encode(path, partial, cadence, Report, ct, embedCaptions: !captionRetry);
             }
             if (slot.Remote != null || extracted)
             {
@@ -397,11 +408,11 @@ internal sealed class CompressionService(
             var (output, videoDecoder) = await CheckOutput(runner, running, candidate, ct);
             decision = JsonSerializer.Serialize(new
             {
-                input, samples, fingerprint, videoDecoder, videoFrames = output.Frames,
+                input, samples, fingerprint, videoDecoder, videoFrames = output.Frames, expectedFrames = input.ExpectedFrames(cadence),
                 videoDecodeError = output.VideoDecodeError, audioDecodeWarnings = output.AudioDecodeWarnings,
-                outputTracks = output.Tracks
+                outputTracks = output.Tracks, outputVideoDuration = output.VideoDuration, captionWarning
             });
-            var check = Verification.Compare(input, output, extracted);
+            var check = Verification.Compare(input, output, extracted, cadence);
             if (!check.Passed) throw new InvalidDataException(string.Join("; ", check.Reasons));
             var outputHash = await Replacement.Fingerprint(candidate, ct);
             if (!InDvrFolder(path, Roots()) || Source.Inspect(path) != source) throw new IOException("Source changed during job");
@@ -410,21 +421,27 @@ internal sealed class CompressionService(
             File.Move(candidate, staged);
             jobs.Move(id, "staged", decision: decision, output: staged, bytes: bytes, outputHash: outputHash,
                 publishIntent: replaceRequested && Config is { Enabled: true, ReplaceOriginals: true },
-                captions: extracted ? "SRT verified" : output.ClosedCaptions ? "A/53 preserved" : "none");
+                captions: captionWarning != null ? (extracted ? "SRT verified; " : "") + captionWarning :
+                    extracted ? "SRT verified" : output.ClosedCaptions ? "A/53 preserved" : "none");
             verifiedStage = true;
             logger.LogInformation("Staged {Path} as {Output}: {Old} → {New} bytes", path, staged, source.Size, bytes);
         }
         catch (WorkerFailure ex)
         {
             await outage!.CancelAsync();
-            jobs.WorkerLost(id, ex.Message);
+            jobs.Move(id, "queued", ex.Message);
             logger.LogWarning(ex, "Worker lost while processing {Path}", path);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested && !verifiedStage)
+        catch (TransferFailure ex) when (!ct.IsCancellationRequested)
+        {
+            jobs.TransferFailed(id, ex.Message);
+            logger.LogWarning(ex, "Job transfer failed for {Path}", path);
+        }
+        catch (Exception) when (ct.IsCancellationRequested && !verifiedStage)
         {
             if (outage?.IsCancellationRequested == true)
             {
-                jobs.WorkerLost(id, $"Worker unavailable: {slot.Remote!.Name}");
+                jobs.Move(id, "queued", $"Worker unavailable: {slot.Remote!.Name}");
                 return;
             }
             // Preserve interrupted work without reusing it or blocking the next attempt.

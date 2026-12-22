@@ -19,7 +19,8 @@ internal sealed class Jobs(string file)
 
     public void Report(long id, int percent) => _progress[id] = percent;
 
-    public void WorkerLost(long id, string reason)
+    // A failed transfer with a healthy worker consumes this job's attempt.
+    public void TransferFailed(long id, string reason)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
@@ -33,6 +34,24 @@ internal sealed class Jobs(string file)
         cmd.Parameters.AddWithValue("$reason", reason);
         if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("Job is not running");
         _progress.TryRemove(id, out _);
+    }
+
+    public bool StartCaptionRetry(long id)
+    {
+        // Persist the mode with the new attempt. An outage during the retry must
+        // resume without A/53 rather than repeatedly crashing the same encoder.
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            UPDATE jobs SET attempts=attempts+1, captions=$warning,
+                decision_json=json_set(decision_json,'$.captionWarning',$warning), updated_at=CURRENT_TIMESTAMP
+            WHERE job_id=$id AND state='encoding' AND attempts<3 AND json_extract(decision_json,'$.captionWarning') IS NULL
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$warning", EncoderArguments.CaptionWarning);
+        if (cmd.ExecuteNonQuery() != 1) return false;
+        _progress.TryRemove(id, out _);
+        return true;
     }
 
     private SqliteConnection Open()
@@ -142,7 +161,7 @@ internal sealed class Jobs(string file)
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
-            UPDATE jobs SET state='queued', error='Server restarted', updated_at=CURRENT_TIMESTAMP
+            UPDATE jobs SET state='queued', attempts=max(0,attempts-1), error='Server restarted', updated_at=CURRENT_TIMESTAMP
             WHERE state IN ('probing','encoding','verifying');
             UPDATE jobs SET state='replace_failed', error='Interrupted replacement; inspect both paths', updated_at=CURRENT_TIMESTAMP
             WHERE state='replacing'
@@ -195,18 +214,24 @@ internal sealed class Jobs(string file)
 
     // Skip and dispatch are competing conditional writes. A stale scheduler snapshot
     // must not start a skipped job or throw and cancel unrelated workers.
-    public bool TryClaim(long id, string worker, DateTime cutoff)
+    public bool TryClaim(long id, string worker, DateTime cutoff) => TryClaim(id, worker, cutoff, out _);
+
+    public bool TryClaim(long id, string worker, DateTime cutoff, out bool captionRetry)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             UPDATE jobs SET state='probing',worker=$worker,attempts=attempts+1,error=NULL,updated_at=CURRENT_TIMESTAMP
             WHERE job_id=$id AND state='queued' AND recorded_end >= $cutoff
+            RETURNING CASE WHEN json_valid(decision_json) THEN json_extract(decision_json,'$.captionWarning') END
             """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$worker", worker);
         cmd.Parameters.AddWithValue("$cutoff", cutoff.ToString("O"));
-        return cmd.ExecuteNonQuery() == 1;
+        using var reader = cmd.ExecuteReader();
+        var claimed = reader.Read();
+        captionRetry = claimed && !reader.IsDBNull(0);
+        return claimed;
     }
 
     public bool Skip(long id) => AdminUpdate(id, """
@@ -215,7 +240,7 @@ internal sealed class Jobs(string file)
         """);
 
     public bool Retry(long id) => AdminUpdate(id, """
-        UPDATE jobs SET state='queued',attempts=0,error=NULL,worker=NULL,updated_at=CURRENT_TIMESTAMP
+        UPDATE jobs SET state='queued',attempts=0,error=NULL,worker=NULL,decision_json=NULL,captions='unknown',updated_at=CURRENT_TIMESTAMP
         WHERE job_id=$id AND state IN ('failed','skipped')
         """);
 
@@ -248,8 +273,10 @@ internal sealed class Jobs(string file)
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             UPDATE jobs SET state=$next, updated_at=CURRENT_TIMESTAMP, error=$error,
+                attempts=CASE WHEN $next='queued' THEN max(0,attempts-1) ELSE attempts END,
                 cadence=coalesce($cadence,cadence), decision_json=coalesce($decision,decision_json),
-                output_path=coalesce($output,output_path), output_size=coalesce($bytes,output_size),
+                output_path=CASE WHEN $next='queued' THEN $output ELSE coalesce($output,output_path) END,
+                output_size=coalesce($bytes,output_size),
                 captions=coalesce($captions,captions), fingerprint=coalesce($fingerprint,fingerprint),
                 output_hash=coalesce($hash,output_hash), new_item_id=coalesce($newItem,new_item_id),
                 publish_intent=CASE WHEN $next='staged' THEN $intent ELSE publish_intent END

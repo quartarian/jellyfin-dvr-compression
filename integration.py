@@ -18,7 +18,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('image')
 parser.add_argument('package', type=Path)
 parser.add_argument('--stage', action='store_true')
-parser.add_argument('--worker', action='store_true', help='Stage two recordings concurrently on a disposable SSH worker')
+parser.add_argument('--worker', action='store_true', help='Exercise parallel encodes and isolated crashes on a disposable SSH worker')
 parser.add_argument('--throughput', action='store_true', help='Benchmark a 1 GiB plugin upload to the test sshd')
 parser.add_argument('--replace', action='store_true', help='Replace a captioned recording in a real library')
 parser.add_argument('--versions', action='store_true', help='Verify refusal for a linked version group')
@@ -53,20 +53,46 @@ CMD ["sh","-ec","mkdir -p /run/sshd; ssh-keygen -A; exec /usr/sbin/sshd -D -e -o
            'mkdir -m 700 /home/encode/.ssh; ssh-keygen -q -t ed25519 -N "" -f /tmp/test_key; '
            'mv /tmp/test_key.pub /home/encode/.ssh/authorized_keys; chown -R encode:encode /home/encode/.ssh')
     if args.worker:
-        # A five-second sample can finish between dashboard polls. Require the two
-        # encode sessions to overlap on the worker itself, before running FFmpeg.
+        # Identify each pipe by its actual bytes, independent of slot/start order.
+        # Abort the exec'd shell itself, not a child whose signal becomes status 134.
         wrapper = """#!/bin/sh
+set -eu
 case " $* " in
   *" libx265 "*)
-    if mkdir /tmp/encode-first 2>/dev/null; then
+    ulimit -c 0
+    header=$(mktemp)
+    head -c 32768 > "$header"
+    hash=$(sha256sum "$header" | cut -d' ' -f1)
+    role=$(cat "/tmp/$hash")
+    case " $* " in
+      *" -a53cc 1 "*) embed=1 ;;
+      *" -a53cc 0 "*) embed=0 ;;
+      *) exit 41 ;;
+    esac
+    echo "$embed" >> "/tmp/$role.runs"
+    case "$role:$embed" in
+      healthy:1)
+        echo $$ > /tmp/healthy.pid
+        cat "$header" - | /usr/bin/ffmpeg -readrate 0.2 "$@"
+        exit $? ;;
+      damaged:1)
         for i in $(seq 1 60); do
-            test -e /tmp/encode-second && break
+            test -s /tmp/healthy.pid && break
             sleep 1
         done
-        test -e /tmp/encode-second || exit 42
-    else
-        touch /tmp/encode-second
-    fi ;;
+        sleep 1
+        kill -0 "$(cat /tmp/healthy.pid)"
+        touch /tmp/overlap
+        kill -ABRT $$ ;;
+      damaged:0)
+        cat "$header" - | /usr/bin/ffmpeg "$@"
+        exit $? ;;
+      persistent:*) kill -ABRT $$ ;;
+      filter:1)
+        echo 'Error reinitializing filters!' >&2
+        exit 222 ;;
+      *) exit 42 ;;
+    esac ;;
 esac
 exec /usr/bin/ffmpeg "$@"
 """
@@ -139,7 +165,7 @@ def connect_worker(config):
         config.update(Workers=[worker], LocalFallbackHours=24)
 
 
-def captioned_video(path):
+def captioned_video(path, *mux_options):
     # FFmpeg cannot author 608 text from SRT. Insert a small CC1 pop-on caption
     # immediately before slice 1 of the corresponding MPEG-2 pictures (no B frames).
     ffmpeg = '/usr/lib/jellyfin-ffmpeg/ffmpeg'
@@ -159,7 +185,7 @@ def captioned_video(path):
         data.extend(first_slice + picture)
     subprocess.run(['docker', 'exec', '-i', container, ffmpeg, '-v', 'error', '-f', 'mpegvideo', '-i', 'pipe:0',
                     '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '5', '-c:v', 'mpeg2video', '-a53cc', '1',
-                    '-c:a', 'ac3', '-f', 'mpegts', path], input=data, check=True)
+                    '-c:a', 'ac3', *mux_options, '-f', 'mpegts', path], input=data, check=True)
 
 
 def library_item(path):
@@ -281,9 +307,19 @@ def stage(config):
               dict(Id='outside', RecordingPath='/config/data/outside.ts', Status='Completed')]
     if parallel:
         second = root + '/Second.ts'
-        execute('cp', path, second)
-        originals[second] = execute('sha256sum', second)
-        timers.append(dict(Id='second', RecordingPath=second, Status='Completed', EndDate='2021-01-01T00:00:00Z'))
+        persistent = root + '/Persistent.ts'
+        filter_error = root + '/Filter.ts'
+        failures = {persistent: (2, 'ABRT'), filter_error: (1, 'Error reinitializing filters')}
+        warning = 'captions not embedded: damaged caption data'
+        for role, recording, service in [('healthy', path, 1), ('damaged', second, 2),
+                                         ('persistent', persistent, 3), ('filter', filter_error, 4)]:
+            if recording != path:
+                # Larger than the SSH window: the dead receiver leaves stdin blocked.
+                captioned_video(recording, '-muxrate', '16000000', '-mpegts_service_id', str(service))
+                originals[recording] = execute('sha256sum', recording)
+                timers.append(dict(Id=role, RecordingPath=recording, Status='Completed', EndDate='2021-01-01T00:00:00Z'))
+            digest = execute('sh', '-ec', 'head -c 32768 "$1" | sha256sum', 'fixture', recording).split()[0]
+            docker('exec', worker_id, 'sh', '-ec', 'echo "$1" > "/tmp/$2"', 'fixture', role, digest)
     execute('cp', path, '/config/data/outside.ts')
     execute('sh', '-c', 'printf "%s" "$1" > /config/data/livetv/timers.json', 'fixture', json.dumps(timers))
     config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0, CompressRecordedAfter='2021-01-01T00:00:00Z')
@@ -296,7 +332,8 @@ def stage(config):
             assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job
             if job['state'] in ('staged', 'replaced', 'replace_failed'):
                 decision = json.loads(job['decision_json'])
-                assert decision['input']['ClosedCaptions'] == args.replace, decision
+                assert decision['input']['ClosedCaptions'] == (args.replace or (parallel and job['path'] == second)), decision
+                assert decision['videoFrames'] >= .9 * decision['expectedFrames'] > 0, decision
                 assert len(decision['samples']) == 4
                 for sample in decision['samples']:
                     assert sum(sample[k] for k in ('Tff', 'Bff', 'Progressive', 'Undetermined')) > 0, sample
@@ -310,6 +347,18 @@ def stage(config):
                     execute('test', '!', '-e', path[:-3] + '.mkv')
                     check_health(old['Id'], path, job['size'])
                     return
+            if parallel and job['path'] in failures:
+                attempts, message = failures[job['path']]
+                assert job['state'] in ('queued', 'probing', 'encoding', 'failed') and job['attempts'] <= attempts, job
+                if job['state'] == 'failed':
+                    assert job['attempts'] == attempts and message in job['error'] and len(job['error']) < 120, job
+                    if job['path'] == persistent:
+                        assert warning in job['captions'] and json.loads(job['decision_json'])['captionWarning'] == warning
+                    assert execute('sha256sum', job['path']) == originals[job['path']]
+                    execute('test', '!', '-e', job['path'][:-3] + '.mkv')
+                    for suffix in ('.partial.mkv', '.compressed.mkv'):
+                        execute('test', '!', '-e', root + '/.' + Path(job['path']).stem + suffix)
+                continue
             assert job['path'] in originals and job['state'] not in ('failed', 'replace_failed'), job
             if playback:
                 assert job['attempts'] <= 1, job
@@ -361,22 +410,33 @@ def stage(config):
             if job['state'] == 'staged' and not args.replace:
                 assert decision['videoDecoder'] == ('test-worker' if args.worker else 'local'), decision
                 assert decision['videoFrames'] > 0 and not decision['videoDecodeError'], decision
-                if args.stage:
+                if args.stage and job['path'] == path:
                     assert decision['audioDecodeWarnings'] > 0, decision
                     assert decision['outputTracks'][0]['Codec'] == 'ac3' and decision['outputTracks'][0]['Packets'] > 0
-                assert job['captions'] == 'none' and json.loads(api('DvrCompression/SavedBytes')) == 0
+                assert json.loads(api('DvrCompression/SavedBytes')) == 0
+                if parallel and job['path'] == second:
+                    assert job['attempts'] == 2 and job['captions'] == 'SRT verified; ' + warning, job
+                    assert decision['captionWarning'] == warning
+                    text = execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-i', job['output_path'],
+                                   '-map', '0:s:0', '-f', 'srt', '-')
+                    assert 'HI' in text, text
+                else:
+                    assert job['captions'] == 'none' and job['attempts'] == 1, job
                 stem = root + '/.' + Path(job['path']).stem
-                assert job['progress'] == 100 and job['attempts'] == 1, job
+                assert job['progress'] == 100, job
                 assert job['output_path'] == stem + '.compressed.mkv' and job['output_size'] > 0
                 execute('test', '-s', job['output_path'])
                 execute('test', '!', '-e', stem + '.partial.mkv')
                 assert originals[job['path']] == execute('sha256sum', job['path'])
-        if not args.replace and len(rows) == len(originals) and all(j['state'] == 'staged' for j in rows):
+        if not args.replace and len(rows) == len(originals) and all(
+                j['state'] == ('failed' if parallel and j['path'] in failures else 'staged') for j in rows):
             assert {j['path'] for j in rows} == set(originals)
             expected = {'test-worker#1', 'test-worker#2'} if parallel else {'local'}
             assert {j['worker'] for j in rows} == expected, rows
             if parallel:
-                docker('exec', worker_id, 'sh', '-ec', 'test -e /tmp/encode-second')
+                docker('exec', worker_id, 'test', '-e', '/tmp/overlap')
+                for role, runs in [('healthy', ['1']), ('damaged', ['1', '0']), ('persistent', ['1', '0']), ('filter', ['1'])]:
+                    assert docker('exec', worker_id, 'cat', f'/tmp/{role}.runs').splitlines() == runs, rows
             return
         time.sleep(5)
     raise RuntimeError('No staged recording: ' + str(rows))

@@ -83,6 +83,8 @@ public class CoreTests
         Assert.Equal("0", Value("-map_metadata"));
         Assert.Equal("0", Value("-map_chapters"));
         Assert.Equal("libx265", Value("-c:v"));
+        Assert.Equal("1", Value("-a53cc"));
+        Assert.DoesNotContain("-reinit_filter", args);
         Assert.Equal("medium", Value("-preset"));
         Assert.Equal("21", Value("-crf"));
         Assert.Equal("yuv420p", Value("-pix_fmt"));
@@ -104,13 +106,52 @@ public class CoreTests
     }
 
     [Fact]
+    public void DamagedCaptionRetryKeepsTracksAndRejectsShortPictureBehindFullLengthAudio()
+    {
+        var args = EncoderArguments.Build("pipe:0", "pipe:1", Cadence.Mixed, 2, embedCaptions: false);
+        Assert.Equal("0", args[args.IndexOf("-a53cc") + 1]);
+        Assert.DoesNotContain("-reinit_filter", args);
+        var audio = new CopiedTrack("ac3", 1000, 120);
+        var source = new Probe(120, "mpeg2video", "tt", ["ac3"], 30, ClosedCaptions: true,
+            Tracks: [audio], VideoDuration: 120);
+        var output = source with { Video = "hevc", Frames = 7000, ClosedCaptions = false,
+            Tracks = [audio, new("subrip", 4, 80)], Subtitles = 1, SubRip = 1, AudioDecodeWarnings = 12 };
+        Assert.True(Verification.Compare(source, output, true).Passed);
+        Assert.False(Verification.Compare(source, output with { VideoDuration = 60 }, true).Passed);
+        Assert.False(Verification.Compare(source, output with { Duration = 60 }, true).Passed);
+        Assert.False(Verification.Compare(source, output with { Tracks = [audio] }, true).Passed);
+        Assert.False(Verification.Compare(source, output with { Audio = [] }, true).Passed);
+        Assert.False(Verification.Compare(source, output with { Tracks = [audio], Subtitles = 0, SubRip = 0 }).Passed);
+    }
+
+    [Theory]
+    [InlineData("Progressive", 104000)]
+    [InlineData("InterlacedVideo", 208000)]
+    [InlineData("Mixed", 208000)]
+    [InlineData("Telecine", 83200)]
+    public void FullTimelineCannotHideFrameLoss(string mode, int expected)
+    {
+        var cadence = Enum.Parse<Cadence>(mode);
+        var rate = Probe.Rate("30000/1001");
+        Assert.Equal(29.97003, rate, 5);
+        var duration = 104000 / rate;
+        var source = new Probe(duration, "mpeg2video", "tt", ["ac3"], rate, VideoDuration: duration);
+        var output = source with { Video = "hevc", Frames = (long)(expected * .95) };
+        Assert.Equal((double)expected, source.ExpectedFrames(cadence), 4);
+        Assert.True(Verification.Compare(source, output, cadence: cadence).Passed);
+        var lost = output with { Frames = 74031L * expected / 104000, FrameRate = 20 };
+        Assert.Contains("Too few decoded frames", Assert.Single(Verification.Compare(source, lost, cadence: cadence).Reasons));
+        Assert.False(Verification.Compare(source with { FrameRate = Probe.Rate("0/0") }, output, cadence: cadence).Passed);
+    }
+
+    [Fact]
     public void VerificationChecksDurationAndTracks()
     {
-        var source = new Probe(100, "mpeg2video", "tt", ["ac3", "aac"]);
+        var source = new Probe(100, "mpeg2video", "tt", ["ac3", "aac"], 30);
         var good = source with { Duration = 101, Video = "hevc", Frames = 6000 };
         Assert.True(Verification.Compare(source, good).Passed);
         Assert.False(Verification.Compare(source, good with { Duration = 101.01 }).Passed);
-        Assert.True(Verification.Compare(source with { Duration = 1000 }, good with { Duration = 995 }).Passed);
+        Assert.True(Verification.Compare(source with { Duration = 1000 }, good with { Duration = 995, Frames = 30000 }).Passed);
         Assert.False(Verification.Compare(source, good with { Audio = ["ac3", "ac3"] }).Passed);
         var bad = good with { Video = "h264", Frames = 0, Duration = double.NaN, Audio = ["aac"] };
         Assert.Equal(4, Verification.Compare(source, bad).Reasons.Count);
@@ -120,7 +161,7 @@ public class CoreTests
     public void CopiedAudioDamageIsAdvisoryButVideoDecodeFailureIsFatal()
     {
         var audio = new CopiedTrack("ac3", 940, 30);
-        var source = new Probe(30, "mpeg2video", "tt", ["ac3"], Tracks: [audio]);
+        var source = new Probe(30, "mpeg2video", "tt", ["ac3"], 30, Tracks: [audio]);
         var output = source with { Video = "hevc", Frames = 1800, AudioDecodeWarnings = 3 };
         Assert.True(Verification.Compare(source, output).Passed);
         Assert.False(Verification.Compare(source, output with { VideoDecodeError = "corrupt HEVC frame" }).Passed);
@@ -132,7 +173,7 @@ public class CoreTests
     public void SparseSubtitleTracksRetainTheirOwnCodecAndTimeline()
     {
         var subtitle = new CopiedTrack("dvb_subtitle", 20, 12);
-        var input = new Probe(90, "mpeg2video", "tt", [], Subtitles: 1, Tracks: [subtitle]);
+        var input = new Probe(90, "mpeg2video", "tt", [], 30, Subtitles: 1, Tracks: [subtitle]);
         var output = input with { Video = "hevc", Frames = 5400 };
         Assert.True(Verification.Compare(input, output).Passed);
         Assert.False(Verification.Compare(input, output with { Tracks = [subtitle with { Codec = "ass" }] }).Passed);
@@ -146,6 +187,7 @@ public class CoreTests
     {
         var args = DecodeArguments.Video(input, 2);
         Assert.Contains("-xerror", args);
+        Assert.Equal("passthrough", args[Array.IndexOf(args, "-fps_mode") + 1]);
         Assert.Equal(new[] { "0:v:0" }, args.Select((arg, index) => (arg, index))
             .Where(pair => pair.arg == "-map").Select(pair => args[pair.index + 1]));
         Assert.Equal(progress, args[Array.IndexOf(args, "-progress") + 1]);
@@ -177,7 +219,7 @@ public class CoreTests
             Assert.Empty(jobs.Pending());
             Assert.Contains(source, jobs.AlreadyHandled());
             var row = Assert.Single(jobs.Recent());
-            Assert.Equal(2L, row["attempts"]);
+            Assert.Equal(1L, row["attempts"]);
             Assert.Equal("Mixed", row["cadence"]);
             using var db = new SqliteConnection($"Data Source={file};Pooling=False");
             db.Open();
@@ -188,5 +230,16 @@ public class CoreTests
             Assert.Equal("wal", cmd.ExecuteScalar());
         }
         finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Noisy720pIsNeverDeinterlaced()
+    {
+        // Real samples from a clean 720p59.94 broadcast; the first is under the 95% progressive threshold.
+        Idet[] samples = [new(3538, 0, 0, 0, 0, 3006, 532), new(3597, 0, 0, 0, 71, 3526, 0),
+            new(3559, 0, 0, 0, 0, 3512, 47), new(3575, 0, 0, 0, 0, 3573, 2)];
+        Assert.Equal(Cadence.Mixed, Idet.Decide("progressive", samples));
+        Assert.Equal(Cadence.Progressive, Idet.Decide("progressive", samples, 60000d / 1001));
+        Assert.Equal(Cadence.Mixed, Idet.Decide("tt", samples, 30000d / 1001));
     }
 }

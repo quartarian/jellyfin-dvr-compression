@@ -21,8 +21,16 @@ public sealed record Worker
     public bool Enabled { get; set; }
 }
 
+internal enum CommandFailure { AbnormalExit, NonzeroExit, Transfer }
+
 internal static class WorkerProtocol
 {
+    // A pump exception is secondary to the server's exit report. No status on
+    // an open channel (e.g. a local write failure) is not a process crash.
+    public static CommandFailure Classify(int? status, string? signal, bool channelClosed) =>
+        signal != null || (channelClosed && status == null) ? CommandFailure.AbnormalExit :
+        status is not null and not 0 ? CommandFailure.NonzeroExit : CommandFailure.Transfer;
+
     private static string Quote(string value)
     {
         if (value.Contains('\0')) throw new ArgumentException("NUL is not a shell argument");
