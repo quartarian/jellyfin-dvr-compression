@@ -22,7 +22,12 @@ parser.add_argument('--worker', action='store_true', help='Exercise parallel enc
 parser.add_argument('--throughput', action='store_true', help='Benchmark a 1 GiB plugin upload to the test sshd')
 parser.add_argument('--replace', action='store_true', help='Replace a captioned recording in a real library')
 parser.add_argument('--versions', action='store_true', help='Verify refusal for a linked version group')
+parser.add_argument('--layouts', action='store_true', help='Replace recordings in mixed-content DVR folders')
 args = parser.parse_args()
+if args.layouts:
+    if args.worker or args.versions or args.stage:
+        parser.error('--layouts requires local replacement')
+    args.replace = True
 if args.versions:
     if args.worker or args.replace or args.stage:
         parser.error('--versions is a separate replacement safety test')
@@ -188,12 +193,17 @@ def captioned_video(path, *mux_options):
                     '-c:a', 'ac3', *mux_options, '-f', 'mpegts', path], input=data, check=True)
 
 
-def library_item(path):
+def library_items():
     query = 'Items?userId=' + admin + '&recursive=true&fields=Path&enableUserData=true'
+    return json.loads(api(query))['Items']
+
+
+def library_item(path):
     for attempt in range(60):
-        for item in json.loads(api(query))['Items']:
-            if item.get('Path') == path:
-                return item
+        matches = [item for item in library_items() if item.get('Path') == path]
+        if matches:
+            assert len(matches) == 1, matches
+            return matches[0]
         time.sleep(1)
     raise RuntimeError('Not indexed: ' + path)
 
@@ -228,7 +238,7 @@ def damage_ac3(path):
 health_db = '/config/data/recording-health/reports.db'
 
 
-def seed_health(item_id, path):
+def seed_health(recordings):
     # v5 corrected capture statuses; its tables are the same as v4.
     with TemporaryDirectory() as tmp:
         file = Path(tmp) / 'reports.db'
@@ -236,13 +246,14 @@ def seed_health(item_id, path):
         with db:
             db.executescript(Path(__file__).with_name('tests').joinpath('Unit/HealthV4.sql').read_text())
             db.execute('PRAGMA user_version=5')
-            size = int(execute('stat', '-c', '%s', path))
-            db.execute("INSERT INTO recordings VALUES(?,?,?,'2021-01-01','dvr')", (item_id, path, size))
-            db.execute("INSERT INTO scans VALUES(?,'decode','{}')", (item_id,))
-            db.execute("INSERT INTO damage VALUES(?,2,3,4,5,6)", (item_id,))
-            db.execute("""INSERT INTO captures(capture_id,timer_id,path,started_at,status,item_id,size)
-                          VALUES(7,'test',?,'2021-01-01','completed',?,?)""", (path, item_id, size))
-            db.execute('INSERT INTO samples(capture_id,t,state) VALUES(7,1,2)')
+            for capture, (path, item_id) in enumerate(recordings.items(), 7):
+                size = int(execute('stat', '-c', '%s', path))
+                db.execute("INSERT INTO recordings VALUES(?,?,?,'2021-01-01','dvr')", (item_id, path, size))
+                db.execute("INSERT INTO scans VALUES(?,'decode','{}')", (item_id,))
+                db.execute("INSERT INTO damage VALUES(?,2,3,4,5,6)", (item_id,))
+                db.execute("""INSERT INTO captures(capture_id,timer_id,path,started_at,status,item_id,size)
+                              VALUES(?,'test',?,'2021-01-01','completed',?,?)""", (capture, path, item_id, size))
+                db.execute('INSERT INTO samples(capture_id,t,state) VALUES(?,1,2)', (capture,))
         db.close()
         execute('mkdir', '-p', str(Path(health_db).parent))
         subprocess.run(['docker', 'exec', '-i', container, 'sh', '-ec', 'cat > "$1"', 'fixture', health_db],
@@ -258,9 +269,81 @@ def check_health(item_id, path, size):
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
         assert db.execute("""SELECT r.item_id,r.path,r.size,c.path,c.size,d.blocks,s.state
                              FROM recordings r JOIN scans USING(item_id) JOIN damage d USING(item_id)
-                             JOIN captures c USING(item_id) JOIN samples s USING(capture_id)""").fetchall() == [
+                             JOIN captures c USING(item_id) JOIN samples s USING(capture_id)
+                             WHERE r.item_id=?""", (item_id,)).fetchall() == [
                                  (item_id, path, size, path, size, 3, 2)]
         db.close()
+
+
+def layouts(config):
+    root = Path('/config/data/livetv/recordings')
+    single = root / 'Morning News/Morning News 2026_12_22_08_00_00.ts'
+    recordings = [single, root / 'Daily News/Daily News 2026_12_21_08_00_00.ts',
+                  root / 'Daily News/Daily News 2026_12_22_08_00_00.ts',
+                  root / 'Garden Show/Season 1/Garden Show S01E02.ts',
+                  root / 'Loose Show/Loose Show S01E03.ts']
+    for file in recordings:
+        execute('mkdir', '-p', str(file.parent))
+        if file == single:
+            captioned_video(str(file))
+        else:
+            execute('cp', str(single), str(file))
+    execute('sh', '-ec', 'echo "<tvshow><title>Loose Show</title></tvshow>" > "$1"',
+            'fixture', str(root / 'Loose Show/tvshow.nfo'))
+    api('Library/VirtualFolders?name=Recordings&refreshLibrary=true',
+        dict(LibraryOptions=dict(PathInfos=[dict(Path=str(root))])))
+    timers, ids, history = [], {}, {}
+    for n, file in enumerate(recordings, 1):
+        path = str(file)
+        old = library_item(path)
+        if file == single:
+            assert old['Type'] == 'Movie' and not any(i.get('Path') == str(file.parent) for i in library_items()), old
+        else:
+            parent = library_item(str(file.parent))
+            assert parent['Type'] == ['Folder', 'Folder', 'Season', 'Series'][n - 2], parent
+            if n >= 4:
+                assert old['Type'] == 'Episode', old
+        ids[path] = old['Id']
+        api('UserItems/' + old['Id'] + '/UserData?userId=' + admin,
+            dict(Played=True, IsFavorite=True, PlayCount=n, PlaybackPositionTicks=n * 5000000,
+                 LastPlayedDate='2025-01-01T00:00:00Z'))
+        data = library_item(path)['UserData']
+        assert data['Played'] and data['IsFavorite'] and data['PlaybackPositionTicks'] == n * 5000000, data
+        history[path] = data
+        timers.append(dict(Id=str(n), RecordingPath=path, Status='Completed', EndDate='2021-01-01T00:00:00Z'))
+    seed_health(ids)
+    execute('sh', '-ec', 'printf "%s" "$1" > /config/data/livetv/timers.json', 'fixture', json.dumps(timers))
+    config.update(Enabled=True, ReplaceOriginals=True, DelayHours=0, CompressRecordedAfter='2021-01-01T00:00:00Z')
+    api(config_route, config)
+    deadline = time.monotonic() + 660
+    while time.monotonic() < deadline:
+        rows = json.loads(api(jobs_route))
+        assert not any(j['state'] in ('failed', 'replace_failed') for j in rows), rows
+        if len(rows) == len(ids) and all(j['state'] == 'replaced' for j in rows):
+            break
+        time.sleep(5)
+    else:
+        raise RuntimeError('Layout replacement timed out: ' + str(rows))
+    assert {j['path'] for j in rows} == set(ids)
+    # Check the publisher's own reconciliation before a full scan can mask a failure.
+    for refresh in (False, True):
+        if refresh:
+            api('Library/Refresh', {})
+        items = library_items()
+        for job in rows:
+            path = job['path']
+            final = path[:-3] + '.mkv'
+            execute('test', '!', '-e', path)
+            execute('test', '-s', final)
+            assert not any(i.get('Path') == path for i in items), items
+            assert api('Items/' + ids[path] + '?userId=' + admin, code=True) == '404'
+            matches = [i for i in items if i.get('Path') == final]
+            assert len(matches) == 1 and matches[0]['Id'] == job['new_item_id'], (job, matches)
+            if path == str(single):
+                assert not any(i.get('Path') == str(single.parent) for i in items), items
+            for key in ('Played', 'IsFavorite', 'PlayCount', 'PlaybackPositionTicks', 'LastPlayedDate'):
+                assert matches[0]['UserData'].get(key) == history[path].get(key), (key, history[path], matches)
+            check_health(job['new_item_id'], final, job['output_size'])
 
 
 def stage(config):
@@ -282,7 +365,7 @@ def stage(config):
         api('UserFavoriteItems/' + old['Id'] + '?userId=' + admin, {})
         before = library_item(path)['UserData']
         assert before['Played'] and before['IsFavorite']
-        seed_health(old['Id'], path)
+        seed_health({path: old['Id']})
         if args.versions:
             other = library_item(sibling)
             assert api('Videos/MergeVersions?ids=' + old['Id'] + ',' + other['Id'], {}, code=True) == '204'
@@ -471,7 +554,9 @@ try:
     assert [config[k] for k in ('DelayHours', 'HealthTimeoutHours', 'LocalFallbackHours', 'LocalThreads')] == [24, 72, 12, 2]
     if args.worker or args.throughput:
         connect_worker(config)
-    if args.stage or args.worker or args.replace:
+    if args.layouts:
+        layouts(config)
+    elif args.stage or args.worker or args.replace:
         stage(config)
     api('Users/New', dict(Name='viewer', Password=password))
     token = json.loads(api('Users/AuthenticateByName', dict(Username='viewer', Pw=password)))['AccessToken']

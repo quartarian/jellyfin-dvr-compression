@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.6.2.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
+Version 0.6.3.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -150,8 +150,11 @@ its publish intent in the same database update that marks it `staged`, freeing i
 slot. A single publisher waits for idle and rechecks both SHA-256 hashes, file metadata,
 DVR location, library entry, current settings and destination. It then atomically moves
 the verified hidden file to `Example.mkv` without overwriting any existing destination.
-The original must be indexed. Jellyfin refreshes its parent and has two minutes to find
-the new item. Both paths must resolve to unique, independent videos in the same folder.
+The original must be indexed. The publisher snapshots user data before the move.
+It validates the original parent and, when Jellyfin expands a single Movie into a
+Folder, that folder's direct children. Each reconciliation has a two-minute limit;
+none requests a recursive scan. Both paths must resolve to unique, independent videos
+in the same physical directory. The TS may change parent but not ID, type or path.
 An owned, merged or alternate version can be pruned with its primary, so the plugin
 retains the TS even if the MKV has a different ID in that case. It copies and reads
 back each user's played state, play count, resume position, favorite, rating, stream
@@ -162,14 +165,18 @@ Jellyfin's library monitor rather than using an item deletion that can remove sh
 NFO files or artwork. If playback or recording starts during import, both files stay in
 place until idle, then the publisher repeats the checks before deleting the TS.
 
-If those checks or the import fail, `replace_failed` records the reason. Both files
-may be present for inspection. On restart, `staged` jobs with explicit intent resume
+On refusal before deletion the publisher tries to move the verified MKV back to
+hidden staging, reindex the TS and restore its user data. If unsafe, it leaves both
+files in place. `replace_failed` records the outcome, including any failure after
+deletion. On restart, `staged` jobs with explicit intent resume
 waiting for publication. Jobs already in `replacing` become `replace_failed` for manual
 inspection: the move or deletion may have happened before the interruption. Schema v3
 preserves old jobs and events and defaults all migrated rows to no intent. Enabling
 replacement does not retroactively publish earlier dry runs.
 
-Recording Health sees the new MKV before the TS disappears. After deletion, the plugin
+Recording Health sees the new MKV before the TS disappears. After deletion the
+publisher reconciles any folder collapse and confirms the sole MKV and its user
+data again. Using that final ID for `new_item_id` and Recording Health, the plugin
 transfers the report, scans, damage, analysis job and capture references in one
 transaction on schema v4 or newer after checking the required columns.
 A busy, conflicting or incompatible database results in a warning and
@@ -203,7 +210,9 @@ Combine `--worker --replace` to report playback of another library item during a
 remote encode. The test checks that the TS remains intact through staging and that
 replacement finishes on the first attempt after playback stops.
 Replacement tests force a library rescan and verify user data and Recording Health
-evidence. `--versions` tests refusal for a linked group. With the Playwright dependencies
+evidence. `--layouts` checks a mixed Recordings library before and after a full
+refresh: a collapsed single Movie, two recordings together, a season and a loose
+episode in a Series. `--versions` tests refusal for a linked group. With the Playwright dependencies
 installed, `python3 tests/jellyfin_web.py jellyfin/jellyfin:12.4 bin/Release/net10.0`
 exercises worker editing and persistence in Modern and Legacy.
 

@@ -5,6 +5,66 @@ namespace Jellyfin.Plugin.DvrCompression;
 
 public class ReplacementTests
 {
+    [Fact]
+    public void DetachedRowsRecoverAndPlaybackOnEitherPathWins()
+    {
+        var published = DateTime.UnixEpoch.AddDays(1);
+        var saved = new WatchState(true, 4, 1234, DateTime.UnixEpoch, true, 8, 2, 3);
+        Assert.Equal(saved, saved.Resolve(WatchState.Empty, WatchState.Empty, published));
+        Assert.Equal(saved, saved.Resolve(null, WatchState.Empty, published));
+        var playback = new WatchState(Position: 3456, LastPlayed: published.AddSeconds(1));
+        var expected = saved with { Played = false, Position = 3456, LastPlayed = playback.LastPlayed };
+        Assert.Equal(expected, saved.Resolve(playback, saved, published));
+        Assert.Equal(expected, saved.Resolve(saved, playback, published));
+        Assert.Equal(expected, expected.Resolve(null, null, published));
+        Assert.Throws<IOException>(() => saved.Resolve(saved, saved with { Position = 789 }, published));
+        Assert.Throws<IOException>(() => saved.Resolve(playback, playback with { Position = 789 }, published));
+    }
+
+    [Theory]
+    [InlineData("verified")]
+    [InlineData("changed")]
+    [InlineData("occupied")]
+    [InlineData("busy")]
+    [InlineData("missing-ts")]
+    public async Task RollbackOnlyHidesOurVerifiedOutput(string scenario)
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var ts = Path.Combine(dir.FullName, "show.ts");
+            var staged = Path.Combine(dir.FullName, ".show.compressed.mkv");
+            File.WriteAllText(ts, "original");
+            File.WriteAllText(staged, "mkv");
+            var job = new Publication(1, Source.Inspect(ts)!, await Replacement.Fingerprint(ts, default),
+                staged, 3, await Replacement.Fingerprint(staged, default));
+            File.Move(staged, job.Final);
+            var published = Source.Inspect(job.Final)!;
+            if (scenario == "occupied") File.WriteAllText(staged, "other");
+            if (scenario == "missing-ts") File.Delete(ts);
+            if (scenario == "changed")
+            {
+                File.WriteAllText(job.Final, "bad");
+                File.SetLastWriteTimeUtc(job.Final, new DateTime(published.Mtime, DateTimeKind.Utc));
+            }
+            Task Rollback() => job.Restage(published, () => true, _ => Task.FromResult(scenario == "busy"), default);
+            if (scenario == "verified")
+            {
+                await Rollback();
+                Assert.False(File.Exists(job.Final));
+                Assert.Equal("mkv", File.ReadAllText(staged));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<IOException>(Rollback);
+                Assert.Equal(scenario == "changed" ? "bad" : "mkv", File.ReadAllText(job.Final));
+                if (scenario == "occupied") Assert.Equal("other", File.ReadAllText(staged));
+            }
+            if (scenario != "missing-ts") Assert.Equal("original", File.ReadAllText(ts));
+        }
+        finally { dir.Delete(true); }
+    }
+
     private static long Stage(Jobs jobs, Source source, string output, bool intent, string? itemId = null)
     {
         jobs.Enqueue(source, itemId);

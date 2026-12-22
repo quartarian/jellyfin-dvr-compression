@@ -2,6 +2,45 @@ using System.Security.Cryptography;
 
 namespace Jellyfin.Plugin.DvrCompression;
 
+// A detached Jellyfin row is not the same as an explicit playback update.
+// Keep values, not mutable UserItemData objects or their item-specific keys.
+internal sealed record WatchState(bool Played = false, int Count = 0, long Position = 0,
+    DateTime? LastPlayed = null, bool Favorite = false, double? Rating = null,
+    int? Audio = null, int? Subtitle = null)
+{
+    public static readonly WatchState Empty = new();
+
+    public WatchState Resolve(WatchState? source, WatchState? output, DateTime publishedAt)
+    {
+        var current = source == null || source == Empty ? this : source;
+        if (current != this && LastPlayed.HasValue && !(current.LastPlayed >= LastPlayed))
+            throw new IOException("Original has conflicting, older user data");
+        // Playback on a recreated TS may start with an empty row. Preserve
+        // preferences and counts that were detached by the catalog change.
+        if (current.LastPlayed >= publishedAt && (!LastPlayed.HasValue || current.LastPlayed > LastPlayed))
+            current = MergePlayback(current);
+        if (output == null || output == Empty || output == this || output == current) return current;
+
+        // A previously detached row can be reattached to either path. Only
+        // prefer divergent MKV progress when it is demonstrably new playback.
+        if (!(output.LastPlayed >= publishedAt))
+            throw new IOException("Replacement already has conflicting user data");
+        if (current.LastPlayed > output.LastPlayed) return current;
+        if (current.LastPlayed == output.LastPlayed)
+            throw new IOException("Conflicting playback updates during replacement");
+        return current.MergePlayback(output);
+    }
+
+    private WatchState MergePlayback(WatchState playback) => playback with
+        {
+            Favorite = Favorite || playback.Favorite,
+            Rating = playback.Rating ?? Rating,
+            Count = Math.Max(Count, playback.Count),
+            Audio = playback.Audio ?? Audio,
+            Subtitle = playback.Subtitle ?? Subtitle
+        };
+}
+
 internal static class Captions
 {
     // No shell: first escape the movie option value, then escape that result for
@@ -18,6 +57,21 @@ internal sealed record Publication(long Id, Source Original, string Fingerprint,
     string OutputHash, string? OriginalItemId = null)
 {
     public string Final => Path.ChangeExtension(Original.Path, ".mkv");
+
+    public async Task Restage(Source published, Func<bool> inDvrFolder,
+        Func<CancellationToken, Task<bool>> busy, CancellationToken ct, Action? beforeMove = null)
+    {
+        if (published.Path != Final || Path.Exists(Staged) || await busy(ct))
+            throw new IOException("Cannot safely hide the published MKV now");
+        // Administrative disable must not prevent cleanup. Recheck both hashes,
+        // the DVR boundary and the original staging name before moving anything.
+        await CheckWhenIdle(published, () => true, inDvrFolder, busy, ct);
+        beforeMove?.Invoke();
+        if (await busy(ct) || Source.Inspect(Final) != published || Source.Inspect(Original.Path) != Original)
+            throw new IOException("Recording changed or busy during rollback");
+        ct.ThrowIfCancellationRequested();
+        File.Move(Final, Staged);
+    }
 
     // No database transaction or library lock spans the wait. A busy interval during
     // hashing invalidates this pass; start again with fresh metadata and both hashes.
