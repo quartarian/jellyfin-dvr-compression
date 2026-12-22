@@ -14,6 +14,8 @@ internal sealed class WorkerFailure(string message, Exception cause) : IOExcepti
 
 internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncoder> logger)
 {
+    private sealed class MissingExitStatus(string message) : IOException(message) { }
+
     private const int BlockSize = 512 * 1024;
 
     private static FileStream OpenSource(string path) =>
@@ -143,20 +145,36 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
 
     public async Task<long> DecodeVideo(Worker worker, string path, CancellationToken ct)
     {
+        int threads = Math.Clamp(worker.Threads, 1, 256);
+        try
+        {
+            return await DecodeOnce(worker, path, threads, ct);
+        }
+        catch (Exception ex) when (ex is not InvalidDataException && !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Remote verification on {Worker} failed; checking health before one retry", worker.Name);
+            var health = await Test(worker, ct);
+            if (!health.Reachable)
+                throw new IOException($"Verification retry unavailable on {worker.Name}: {health.Error}", ex);
+            // Avoid repeating the same frame-threaded path after a possible native crash.
+            if (ex is MissingExitStatus) threads = 1;
+            return await DecodeOnce(worker, path, threads, ct, verbose: true);
+        }
+    }
+
+    private async Task<long> DecodeOnce(Worker worker, string path, int threads, CancellationToken ct, bool verbose = false)
+    {
+        ct.ThrowIfCancellationRequested();
         using var source = OpenSource(path);
         using var key = LoadKey(worker.PrivateKeyPath);
         using var client = Client(worker, key);
         await client.ConnectAsync(ct);
-        var args = DecodeArguments.Video("pipe:0", Math.Clamp(worker.Threads, 1, 256));
+        var args = DecodeArguments.Video("pipe:0", threads, verbose);
         using var command = client.CreateCommand(WorkerProtocol.Command(worker.FfmpegPath, args));
-        return await Transfer(client, command, source, Stream.Null, _ => { }, ct);
+        var frames = await Transfer(client, command, source, Stream.Null, _ => { }, ct);
+        if (frames <= 0) throw new IOException("Remote verification returned no decoded frame progress");
+        return frames;
     }
-
-    // ChannelInputStream.Write is synchronous and PipeStream.Read can wait on a monitor.
-    // Long-running pumps avoid thread-pool dispatch per chunk and keep all three
-    // directions draining independently, even when the remote channel window closes.
-    private static Task Pump(Action action) => Task.Factory.StartNew(action, CancellationToken.None,
-        TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     private readonly record struct PumpStats(long Bytes, double ReadSeconds, double WriteSeconds);
 
@@ -192,7 +210,24 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
         stop.CancelAfter(limit);
         var token = stop.Token;
         var clock = Stopwatch.StartNew();
-        var execution = command.ExecuteAsync();
+        var completions = new List<string>(4);
+        void Ended(string name)
+        {
+            lock (completions) completions.Add($"{name}@{clock.ElapsedMilliseconds}ms");
+        }
+        // Channel writes and pipe reads can block. Drain all three independently.
+        Task Pump(string name, Action action) => Task.Factory.StartNew(() =>
+        {
+            try { action(); }
+            finally { Ended(name); }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        async Task ObserveExecution(Task task)
+        {
+            try { await task; }
+            finally { Ended("execution"); }
+        }
+        var execution = ObserveExecution(command.ExecuteAsync());
         using var abort = token.Register(() =>
         {
             // The shell was replaced by exec. Signal that process, then break blocked channel I/O
@@ -202,10 +237,17 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
         });
 
         PumpStats upload = default, download = default;
+        var expectedBytes = source.Length;
+        long sent = 0;
+        bool stdinClosed = false;
         void Upload()
         {
-            using var stdin = command.CreateInputStream(); // Dispose sends SSH EOF, not channel close.
-            upload = Copy(source, stdin, token);
+            using (var stdin = command.CreateInputStream())
+            {
+                try { upload = Copy(source, stdin, token); }
+                finally { sent = stdin.Position; } // SSH.NET counts completed writes, even on a later failure.
+            }
+            stdinClosed = true;
         }
 
         var tail = new StringBuilder();
@@ -242,8 +284,10 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
         }
 
         // A failed writer (e.g. full disk) must stop the other pumps before waiting for them.
-        var pumps = new List<Task> { execution, Pump(Diagnostics),
-            Pump(() => download = Copy(command.OutputStream, destination, token)), Pump(Upload) };
+        var stderr = Pump("stderr", Diagnostics);
+        var stdout = Pump("stdout", () => download = Copy(command.OutputStream, destination, token));
+        var uploader = Pump("stdin", Upload);
+        var pumps = new List<Task> { execution, stderr, stdout, uploader };
         try
         {
             while (pumps.Count > 0)
@@ -253,8 +297,12 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
                 await done;
             }
             token.ThrowIfCancellationRequested();
-            if (command.ExitStatus == null) throw new IOException("Worker disconnected without an exit status");
-            if (command.ExitStatus != 0) throw new InvalidDataException($"FFmpeg exited {command.ExitStatus}: {tail}");
+            // SSH.NET 2026.0.1 completes on channel close, not EOF. An exit-signal
+            // request sets ExitSignal *instead* of ExitStatus; waiting longer cannot fix it.
+            if (command.ExitStatus == null || command.ExitSignal != null)
+                throw new MissingExitStatus("Worker closed without a normal exit status");
+            if (command.ExitStatus != 0) throw new InvalidDataException($"FFmpeg exited {command.ExitStatus}");
+            if (sent != expectedBytes) throw new IOException("Incomplete SSH upload");
             logger.LogInformation(
                 "SSH {Host}: {Up} bytes up, {Down} bytes down in {Elapsed:F2}s; source reads {Read:F2}s, " +
                 "SSH writes including backpressure {Send:F2}s, destination writes {Write:F2}s",
@@ -265,11 +313,25 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
         catch (Exception ex)
         {
             bool stalled = token.IsCancellationRequested;
-            await stop.CancelAsync();
+            // An early FFmpeg error can race the final write/EOF. Let the server
+            // deliver its status before aborting, but never wait on a blocked writer.
+            if (uploader.IsFaulted && !execution.IsCompleted && !stalled)
+                await Task.WhenAny(execution, Task.Delay(TimeSpan.FromSeconds(2), token));
+            var status = command.ExitStatus;
+            var signal = command.ExitSignal;
+            if (pumps.Count != 0) await stop.CancelAsync();
             try { await Task.WhenAll(pumps); } catch (Exception) { /* preserve first failure */ }
             ct.ThrowIfCancellationRequested();
-            if (stalled) throw new TimeoutException("Remote FFmpeg stalled for ten minutes", ex);
-            throw;
+            var detail = $"completion=[{string.Join(", ", completions)}], " +
+                $"exit-status={status?.ToString() ?? "missing"}, exit-signal={signal ?? "none"}, " +
+                $"sent={sent}/{expectedBytes}, stdinClosed={stdinClosed}, received={download.Bytes}, " +
+                $"frames={lastFrame}, stderr tail: {tail}";
+            if (stalled) throw new TimeoutException($"Remote FFmpeg stalled for ten minutes; {detail}", ex);
+            if ((status.HasValue && status.Value != 0) || ex is InvalidDataException)
+                throw new InvalidDataException($"FFmpeg failed; {detail}", ex);
+            if (ex is MissingExitStatus || signal != null)
+                throw new MissingExitStatus($"{ex.Message}; {detail}");
+            throw new IOException($"{ex.Message}; {detail}", ex);
         }
     }
 }

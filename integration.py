@@ -26,14 +26,16 @@ jobs_route = 'DvrCompression/Jobs'
 test_route = 'DvrCompression/Workers/Test'
 benchmark_route = 'DvrCompression/Workers/Throughput'
 parallel = args.worker and not args.replace
+playback = args.worker and args.replace
 network = 'none'
 if args.worker or args.throughput:
     network = 'dvr-' + secrets.token_hex(6)
     image = network + '-sshd'
     subprocess.run(['docker', 'build', '-t', image, '-'], text=True, check=True, input="""
-FROM alpine:3.22
-RUN apk add --no-cache openssh ffmpeg && adduser -D encode && passwd -d encode
-CMD ["sh","-ec","ssh-keygen -A; exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no"]
+# FFmpeg 7.1. Alpine 3.22's 6.1.2 segfaults decoding captioned HEVC.
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server ffmpeg && useradd -m -s /bin/sh encode && passwd -d encode
+CMD ["sh","-ec","mkdir -p /run/sshd; ssh-keygen -A; exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no"]
 """)
     atexit.register(docker, 'image', 'rm', image)
     docker('network', 'create', '--internal', network)
@@ -43,7 +45,7 @@ CMD ["sh","-ec","ssh-keygen -A; exec /usr/sbin/sshd -D -e -o PasswordAuthenticat
     docker('exec', worker_id, 'sh', '-ec',
            'mkdir -m 700 /home/encode/.ssh; ssh-keygen -q -t ed25519 -N "" -f /tmp/test_key; '
            'mv /tmp/test_key.pub /home/encode/.ssh/authorized_keys; chown -R encode:encode /home/encode/.ssh')
-    if parallel:
+    if args.worker:
         # A five-second sample can finish between dashboard polls. Require the two
         # encode sessions to overlap on the worker itself, before running FFmpeg.
         wrapper = """#!/bin/sh
@@ -58,6 +60,15 @@ case " $* " in
     else
         touch /tmp/encode-second
     fi ;;
+esac
+exec /usr/bin/ffmpeg "$@"
+"""
+        if playback:
+            # Stretch the actual encode across multiple scheduler ticks, not the
+            # health probe or the subsequent verification decode.
+            wrapper = """#!/bin/sh
+case " $* " in
+  *" libx265 "*) exec /usr/bin/ffmpeg -readrate 0.1 "$@" ;;
 esac
 exec /usr/bin/ffmpeg "$@"
 """
@@ -92,7 +103,7 @@ def connect_worker(config):
     subprocess.run(['docker', 'exec', '-i', container, 'sh', '-ec',
                     'umask 077; cat > /config/data/dvr-compression/test_key'], input=key, check=True)
     worker = dict(Name='test-worker', Host='worker', Port=22, User='encode', PrivateKeyPath='test_key',
-                  HostKeySha256='', FfmpegPath='/tmp/test-ffmpeg' if parallel else '/usr/bin/ffmpeg',
+                  HostKeySha256='', FfmpegPath='/tmp/test-ffmpeg' if args.worker else '/usr/bin/ffmpeg',
                   Threads=2, MaxJobs=2 if parallel else 1, Enabled=True)
     key_path = '/config/data/dvr-compression/test_key'
     execute('chmod', '0644', key_path)
@@ -185,11 +196,20 @@ def stage(config):
     execute('mkdir', '-p', root)
     if args.replace:
         captioned_video(path)
+        if playback:
+            movie = root + '/Unrelated movie.ts'
+            execute('cp', path, movie)
         api('Library/VirtualFolders?name=Recordings&collectionType=homevideos&refreshLibrary=true',
             dict(LibraryOptions=dict(PathInfos=[dict(Path=root)])))
         old = library_item(path)
         api('UserPlayedItems/' + old['Id'] + '?userId=' + admin, {})
         assert library_item(path)['UserData']['Played']
+        if playback:
+            movie_id = library_item(movie)['Id']
+            playing = dict(ItemId=movie_id, MediaSourceId=movie_id, PlaySessionId=secrets.token_hex(16),
+                           PlayMethod='DirectPlay', PositionTicks=0, CanSeek=True, IsPaused=False)
+            started = stopped = False
+            staged_at = None
     else:
         execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
                 'testsrc2=size=320x180:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440',
@@ -219,7 +239,29 @@ def stage(config):
         for job in rows:
             assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job
             assert job['path'] in originals and job['state'] not in ('failed', 'replace_failed'), job
+            if playback:
+                assert job['attempts'] <= 1, job
+                if job['state'] == 'encoding' and not started:
+                    assert job['worker'] == 'test-worker', job
+                    api('Sessions/Playing', playing)
+                    started = True
+                if started and not stopped:
+                    assert job['attempts'] == 1 and job['state'] in ('encoding', 'verifying', 'staged'), job
+                    api('Sessions/Playing/Progress', playing)
+                    assert any((s.get('NowPlayingItem') or {}).get('Id') == movie_id
+                               for s in json.loads(api('Sessions')))
+                    assert execute('sha256sum', path) == originals[path]
+                    execute('test', '!', '-e', path[:-3] + '.mkv')
+                    if job['state'] == 'staged':
+                        assert job['publish_intent'] == 1 and json.loads(job['decision_json'])['videoDecoder'] == 'test-worker'
+                        execute('test', '-s', job['output_path'])
+                        staged_at = staged_at or time.monotonic()
+                        if time.monotonic() - staged_at >= 20:
+                            api('Sessions/Playing/Stopped', playing)
+                            stopped = True
             if job['state'] == 'replaced':
+                if playback:
+                    assert started and stopped and job['attempts'] == 1, job
                 final = path[:-3] + '.mkv'
                 assert args.replace and job['output_path'] == final and job['captions'] == 'SRT verified', job
                 execute('test', '-s', final)

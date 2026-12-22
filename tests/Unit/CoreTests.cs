@@ -183,7 +183,7 @@ public class CoreTests
             db.Open();
             using var cmd = db.CreateCommand();
             cmd.CommandText = "PRAGMA user_version";
-            Assert.Equal(2L, cmd.ExecuteScalar());
+            Assert.Equal(3L, cmd.ExecuteScalar());
             cmd.CommandText = "PRAGMA journal_mode";
             Assert.Equal("wal", cmd.ExecuteScalar());
         }

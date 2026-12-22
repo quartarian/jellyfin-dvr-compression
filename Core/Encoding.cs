@@ -92,8 +92,8 @@ internal sealed record Probe(double Duration, string Video, string? FieldOrder, 
 
 internal static class DecodeArguments
 {
-    public static string[] Video(string input, int threads) =>
-        ["-nostdin", "-v", "error", "-nostats", "-xerror", "-threads", threads.ToString(CultureInfo.InvariantCulture),
+    public static string[] Video(string input, int threads, bool verbose = false) =>
+        ["-nostdin", "-v", verbose ? "verbose" : "error", "-nostats", "-xerror", "-threads", threads.ToString(CultureInfo.InvariantCulture),
          "-an", "-sn", "-i", input, "-map", "0:v:0", "-progress", input == "pipe:0" ? "pipe:2" : "pipe:1",
          "-f", "null", "-"];
 }

@@ -5,6 +5,88 @@ namespace Jellyfin.Plugin.DvrCompression;
 
 public class ReplacementTests
 {
+    private static long Stage(Jobs jobs, Source source, string output, bool intent)
+    {
+        jobs.Enqueue(source, null);
+        var (id, _) = Assert.Single(jobs.Pending());
+        Assert.True(jobs.TryClaim(id, "z13", DateTime.UnixEpoch));
+        jobs.Move(id, "encoding", fingerprint: "source-hash");
+        jobs.Move(id, "verifying");
+        jobs.Move(id, "staged", output: output, bytes: 42, outputHash: "verified-hash", publishIntent: intent);
+        return id;
+    }
+
+    [Fact]
+    public void MigrationPreservesHistoryAndOnlyExplicitStagedIntentResumes()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var file = Path.Combine(dir.FullName, "jobs.db");
+            var jobs = new Jobs(file);
+            jobs.Initialize();
+            var old = Stage(jobs, new("/old.ts", 100, DateTime.UtcNow.Ticks), "/.old.compressed.mkv", false);
+            using var db = new SqliteConnection($"Data Source={file};Pooling=False");
+            db.Open();
+            Sql(db, "ALTER TABLE jobs DROP COLUMN publish_intent; PRAGMA user_version=2");
+            var events = Sql(db, "SELECT count(*) FROM job_events");
+            jobs.Initialize();
+            Assert.Equal(3L, Sql(db, "PRAGMA user_version"));
+            Assert.Equal(events, Sql(db, "SELECT count(*) FROM job_events"));
+            Assert.Equal(old, Assert.Single(jobs.Recent())["job_id"]);
+            Assert.Null(jobs.NextPublication());
+            Stage(jobs, new("/dry.ts", 100, DateTime.UtcNow.Ticks), "/.dry.compressed.mkv", false);
+            var source = new Source("/publish.ts", 100, DateTime.UtcNow.Ticks);
+            var id = Stage(jobs, source, "/.publish.compressed.mkv", true);
+            jobs = new Jobs(file);
+            jobs.Initialize();
+            jobs.Recover();
+            Assert.Equal(new Publication(id, source, "source-hash", "/.publish.compressed.mkv", 42, "verified-hash"),
+                jobs.NextPublication());
+            jobs.Move(id, "replacing");
+            jobs.Recover();
+            Assert.Null(jobs.NextPublication());
+            Assert.Equal("replace_failed", Sql(db, $"SELECT state FROM jobs WHERE job_id={id}"));
+            Assert.Equal(2L, Sql(db, "SELECT count(*) FROM jobs WHERE state='staged' AND publish_intent=0"));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangedSourceWhileBusyRefusesPublicationOrDeletion(bool alreadyMoved)
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(dir.FullName, "show.ts");
+            var staged = Path.Combine(dir.FullName, ".show.compressed.mkv");
+            File.WriteAllText(path, "original");
+            File.WriteAllText(staged, "mkv");
+            var job = new Publication(1, Source.Inspect(path)!, await Replacement.Fingerprint(path, default),
+                staged, 3, await Replacement.Fingerprint(staged, default));
+            if (alreadyMoved) File.Move(staged, job.Final);
+            var published = alreadyMoved ? Source.Inspect(job.Final) : null;
+            int polls = 0;
+            Task<bool> Busy(CancellationToken _)
+            {
+                if (++polls != 1) return Task.FromResult(false);
+                File.WriteAllText(path, "modified");
+                File.SetLastWriteTimeUtc(path, new DateTime(job.Original.Mtime, DateTimeKind.Utc));
+                return Task.FromResult(true);
+            }
+            var error = await Assert.ThrowsAsync<IOException>(() =>
+                job.CheckWhenIdle(published, () => true, () => true, Busy, default, pollMilliseconds: 0));
+            Assert.Contains("fingerprint", error.Message);
+            Assert.True(polls >= 2);
+            Assert.Equal("modified", File.ReadAllText(path));
+            Assert.Equal(alreadyMoved, File.Exists(job.Final));
+            Assert.Equal(!alreadyMoved, File.Exists(staged));
+        }
+        finally { dir.Delete(true); }
+    }
+
     [Theory]
     [InlineData("/DVR/show.ts", "/DVR/show.ts")]
     [InlineData("O'Brien.ts", @"O\\\'Brien.ts")]

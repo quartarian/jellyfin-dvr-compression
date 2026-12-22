@@ -16,7 +16,30 @@ internal sealed class CompressionService(
     ISessionManager sessions, ILibraryManager library, IMediaEncoder encoder,
     RemoteEncoder remote, LibraryReplacement replacement, ILogger<CompressionService> logger) : BackgroundService
 {
-    private sealed record Running(Assignment Slot, CancellationTokenSource Stop, Task Work);
+    private sealed class Running(Assignment slot, CancellationTokenSource stop)
+    {
+        public Assignment Slot { get; } = slot;
+        public CancellationTokenSource Stop { get; } = stop;
+        public Task Work { get; set; } = Task.CompletedTask;
+        private bool _reachedEncoding;
+
+        // Serialize the busy decision with the persisted probing → encoding boundary.
+        public void BeginEncoding(Action transition)
+        {
+            lock (this)
+            {
+                Stop.Token.ThrowIfCancellationRequested();
+                transition();
+                _reachedEncoding = true;
+            }
+        }
+
+        public void OnBusy()
+        {
+            lock (this)
+                if (Slot.CancelWhenBusy(_reachedEncoding)) Stop.Cancel();
+        }
+    }
     private readonly Dictionary<Worker, (DateTimeOffset Checked, bool Online)> _health = [];
     private readonly WorkerPolicy _policy = new();
     private HashSet<Source> _previous = [];
@@ -40,6 +63,9 @@ internal sealed class CompressionService(
         var nextScan = DateTime.MinValue;
         using var tick = new PeriodicTimer(TimeSpan.FromSeconds(15));
         var running = new Dictionary<string, Running>(StringComparer.OrdinalIgnoreCase);
+        // One independent publisher serializes library mutations without reserving an encoder.
+        Task publishing = Task.CompletedTask;
+        CancellationTokenSource? publishStop = null;
         // Each worker's current slots share a loss signal, independent of administrative stops.
         var outages = new Dictionary<Worker, CancellationTokenSource>();
         try
@@ -48,6 +74,12 @@ internal sealed class CompressionService(
             {
                 try
                 {
+                    if (publishing.IsCompleted && publishStop != null)
+                    {
+                        publishStop.Dispose();
+                        publishStop = null;
+                        await publishing;
+                    }
                     foreach (var item in running.Values.Where(r => r.Work.IsCompleted).ToArray())
                     {
                         running.Remove(item.Slot.Name);
@@ -65,6 +97,7 @@ internal sealed class CompressionService(
 
                     if (Config is not { Enabled: true } settings)
                     {
+                        publishStop?.Cancel();
                         foreach (var item in running.Values) item.Stop.Cancel();
                         _health.Clear();
                         _previous.Clear();
@@ -73,6 +106,12 @@ internal sealed class CompressionService(
                         continue;
                     }
 
+                    if (publishStop == null && jobs.NextPublication() is { } pending)
+                    {
+                        publishStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                        publishing = replacement.Publish(pending, () => InDvrFolder(pending.Original.Path, Roots()),
+                            Busy, publishStop.Token);
+                    }
                     var workers = settings.Workers.Where(w => w.Enabled).ToArray();
                     foreach (var item in running.Values)
                         if (item.Slot.Remote is { } assigned && !workers.Contains(assigned)) item.Stop.Cancel();
@@ -87,7 +126,7 @@ internal sealed class CompressionService(
                     if (!scan && running.Count == 0 && _eligible.Count == 0) continue;
                     if (await Busy(stoppingToken))
                     {
-                        foreach (var item in running.Values) item.Stop.Cancel();
+                        foreach (var item in running.Values) item.OnBusy();
                         continue;
                     }
 
@@ -96,6 +135,11 @@ internal sealed class CompressionService(
                         nextScan = DateTime.UtcNow.AddMinutes(5);
                         _eligible.Clear();
                         await Discover(settings, stoppingToken);
+                        if (_eligible.Count != 0 && await Busy(stoppingToken))
+                        {
+                            foreach (var item in running.Values) item.OnBusy();
+                            continue;
+                        }
                     }
 
                     foreach (var slot in slots)
@@ -112,8 +156,9 @@ internal sealed class CompressionService(
                             if (Config is not { Enabled: true, CompressRecordedAfter: { } cutoff } current) break;
                             if (!jobs.TryClaim(job.Id, slot.Name, cutoff)) continue;
                             var stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, outage?.Token ?? default);
-                            running.Add(slot.Name, new(slot, stop,
-                                ProcessJob(job.Id, job.Source, current, slot, outage, stop.Token)));
+                            var item = new Running(slot, stop);
+                            running.Add(slot.Name, item);
+                            item.Work = ProcessJob(job.Id, job.Source, current, item, outage, stop.Token);
                             break;
                         }
                     }
@@ -129,9 +174,11 @@ internal sealed class CompressionService(
         finally
         {
             foreach (var item in running.Values) item.Stop.Cancel();
-            try { await Task.WhenAll(running.Values.Select(r => r.Work)); }
+            publishStop?.Cancel();
+            try { await Task.WhenAll(running.Values.Select(r => r.Work).Append(publishing)); }
             finally
             {
+                publishStop?.Dispose();
                 foreach (var item in running.Values) item.Stop.Dispose();
                 foreach (var loss in outages.Values) loss.Dispose();
             }
@@ -158,7 +205,8 @@ internal sealed class CompressionService(
         if (sessions.Sessions.Any(s => s.NowPlayingItem != null)) return true;
         var timers = (await liveTv.GetTimers(new TimerQuery(), ct)).Items;
         return timers.Any(t => t.Status == RecordingStatus.InProgress ||
-            (!string.IsNullOrEmpty(t.ExternalId) && recordings.GetActiveRecordingPath(t.ExternalId) != null));
+            (!string.IsNullOrEmpty(t.ExternalId) && recordings.GetActiveRecordingPath(t.ExternalId) != null)) ||
+            sessions.Sessions.Any(s => s.NowPlayingItem != null);
     }
 
     private string[] Roots() => recordings.GetRecordingFolders().SelectMany(f => f.Locations).ToArray();
@@ -246,9 +294,10 @@ internal sealed class CompressionService(
         return cmd.ExecuteScalar() != null;
     }
 
-    private async Task<(Probe Output, string Decoder)> CheckOutput(LocalEncoder local, Worker? worker,
+    private async Task<(Probe Output, string Decoder)> CheckOutput(LocalEncoder local, Running running,
         string path, CancellationToken ct)
     {
+        var worker = running.Slot.Remote;
         var output = await local.ProbeAsync(path, ct);
         if (output.Audio.Length > 0)
         {
@@ -271,8 +320,7 @@ internal sealed class CompressionService(
                 try
                 {
                     var frames = await remote.DecodeVideo(worker, path, ct);
-                    if (frames > 0) return (output with { Frames = frames }, decoder);
-                    logger.LogWarning("No frame progress from {Worker}; verifying locally", decoder);
+                    return (output with { Frames = frames }, decoder);
                 }
                 catch (Exception ex) when (ex is not InvalidDataException && !ct.IsCancellationRequested)
                 {
@@ -280,7 +328,10 @@ internal sealed class CompressionService(
                 }
                 decoder = "local";
             }
-            return (output with { Frames = await local.DecodeVideo(path, ct) }, decoder);
+            if (worker == null && await Busy(ct)) running.OnBusy();
+            var decoded = worker == null ? await local.DecodeVideo(path, ct) :
+                await IdleDecode.Run(token => local.DecodeVideo(path, token), Busy, ct);
+            return (output with { Frames = decoded }, decoder);
         }
         catch (InvalidDataException ex)
         {
@@ -288,9 +339,10 @@ internal sealed class CompressionService(
         }
     }
 
-    private async Task ProcessJob(long id, Source source, CompressionConfig settings, Assignment slot,
+    private async Task ProcessJob(long id, Source source, CompressionConfig settings, Running running,
         CancellationTokenSource? outage, CancellationToken ct)
     {
+        var slot = running.Slot;
         var path = source.Path;
         var prefix = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileNameWithoutExtension(path));
         var partial = prefix + ".partial.mkv";
@@ -309,12 +361,16 @@ internal sealed class CompressionService(
             var runner = new LocalEncoder(encoder, Math.Clamp(settings.LocalThreads, 1, 256));
             var fingerprint = await Replacement.Fingerprint(path, ct);
             var input = await runner.ProbeAsync(path, ct);
+            if (await Busy(ct)) running.OnBusy();
             var samples = await runner.Sample(path, input.Duration, ct);
             var cadence = Idet.Decide(input.FieldOrder, samples);
+            if (await Busy(ct)) running.OnBusy();
             var extracted = await runner.ExtractCaptions(path, srt, ct);
             var captions = extracted ? "SRT extracted" : input.ClosedCaptions ? "A/53 only" : "none";
-            jobs.Move(id, "encoding", cadence: cadence, decision: JsonSerializer.Serialize(new { input, samples, fingerprint }),
-                output: partial, captions: captions, fingerprint: fingerprint);
+            if (await Busy(ct)) running.OnBusy();
+            running.BeginEncoding(() => jobs.Move(id, "encoding", cadence: cadence,
+                decision: JsonSerializer.Serialize(new { input, samples, fingerprint }),
+                output: partial, captions: captions, fingerprint: fingerprint));
             jobs.Log(id, $"{cadence}; captions: {captions}; worker: {slot.Name}");
             void Report(string line)
             {
@@ -338,7 +394,7 @@ internal sealed class CompressionService(
             }
             jobs.Report(id, 99);
             jobs.Move(id, "verifying", output: candidate);
-            var (output, videoDecoder) = await CheckOutput(runner, slot.Remote, candidate, ct);
+            var (output, videoDecoder) = await CheckOutput(runner, running, candidate, ct);
             decision = JsonSerializer.Serialize(new
             {
                 input, samples, fingerprint, videoDecoder, videoFrames = output.Frames,
@@ -353,12 +409,10 @@ internal sealed class CompressionService(
             var bytes = new FileInfo(candidate).Length;
             File.Move(candidate, staged);
             jobs.Move(id, "staged", decision: decision, output: staged, bytes: bytes, outputHash: outputHash,
+                publishIntent: replaceRequested && Config is { Enabled: true, ReplaceOriginals: true },
                 captions: extracted ? "SRT verified" : output.ClosedCaptions ? "A/53 preserved" : "none");
             verifiedStage = true;
             logger.LogInformation("Staged {Path} as {Output}: {Old} → {New} bytes", path, staged, source.Size, bytes);
-            if (replaceRequested)
-                await replacement.Publish(id, source, fingerprint, staged, bytes, outputHash, check,
-                    () => InDvrFolder(path, Roots()), Busy, ct);
         }
         catch (WorkerFailure ex)
         {

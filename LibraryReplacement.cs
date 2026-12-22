@@ -13,34 +13,35 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
     IUserManager users, IUserDataManager userData, IFileSystem fileSystem, IApplicationPaths paths,
     ILogger<LibraryReplacement> logger)
 {
-    // Two workers can finish episodes in the same folder at once. Serialize library mutations.
-    private readonly SemaphoreSlim _gate = new(1, 1);
-
     private static bool Enabled => Plugin.Instance?.Configuration is { Enabled: true, ReplaceOriginals: true };
 
-    public async Task Publish(long id, Source source, string fingerprint, string staged, long bytes, string outputHash,
-        Verification verification, Func<bool> inDvrFolder, Func<CancellationToken, Task<bool>> busy, CancellationToken ct)
+    public async Task Publish(Publication job, Func<bool> inDvrFolder,
+        Func<CancellationToken, Task<bool>> busy, CancellationToken ct)
     {
+        var (id, source, _, staged, bytes, _) = job;
         var path = source.Path;
-        var final = Path.ChangeExtension(path, ".mkv");
-        bool acquired = false, published = false, deleted = false;
+        var final = job.Final;
+        bool replacing = false, published = false, deleted = false;
         try
         {
-            await _gate.WaitAsync(ct);
-            acquired = true;
-            jobs.Move(id, "replacing");
-            var old = library.FindByPath(path, false) ?? throw new IOException("Original is not indexed by Jellyfin");
-            if (old.Path != path || old.GetParent() is not Folder parent)
-                throw new IOException("Cannot identify original library folder");
+            Source stagedFile;
+            BaseItem old;
+            Folder parent;
+            do
+            {
+                stagedFile = await job.CheckWhenIdle(null, () => Enabled, inDvrFolder, busy, ct);
+                old = library.FindByPath(path, false) ?? throw new IOException("Original is not indexed by Jellyfin");
+                if (old.Path != path || old.GetParent() is not Folder folder)
+                    throw new IOException("Cannot identify original library folder");
+                parent = folder;
+            } while (await busy(ct));
             var oldId = old.Id.ToString("N");
-            var saved = users.Users.Select(user => (user, data: userData.GetUserData(user, old))).ToList();
-            var stagedFile = Source.Inspect(staged);
-            if (stagedFile == null || stagedFile.Size != bytes) throw new IOException("Staging file changed");
-            var active = await busy(ct);
-            var refusal = Replacement.PublishRefusal(Enabled, verification.Passed, active, inDvrFolder(),
-                source, Source.Inspect(path), Path.Exists(final));
-            if (refusal != null) throw new IOException(refusal);
             ct.ThrowIfCancellationRequested();
+            if (!Enabled) throw new IOException("Replacement disabled before publication");
+            if (!inDvrFolder() || Source.Inspect(path) != source || Source.Inspect(staged) != stagedFile)
+                throw new IOException("File changed before publication");
+            jobs.Move(id, "replacing");
+            replacing = true;
             // Same filesystem, no overwrite. The Health removal listener must see this path
             // before the original goes away. A failed import leaves both files for inspection.
             File.Move(staged, final);
@@ -52,33 +53,34 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
             var item = await Index(parent, final, ct);
             if (item.Id == old.Id) throw new IOException("Jellyfin did not create a distinct replacement item");
             var newId = item.Id.ToString("N");
-            foreach (var (user, data) in saved)
-            {
-                if (data == null) continue;
-                // SaveUserData changes Key; don't mutate Jellyfin's cached old user data.
-                var copy = new UserItemData
-                {
-                    Key = item.GetUserDataKeys().First(), Played = data.Played,
-                    PlaybackPositionTicks = data.PlaybackPositionTicks, IsFavorite = data.IsFavorite,
-                    PlayCount = data.PlayCount, LastPlayedDate = data.LastPlayedDate, Rating = data.Rating
-                };
-                userData.SaveUserData(user, item, copy, UserDataSaveReason.Import, ct);
-            }
-            jobs.Log(id, $"Imported user data for {saved.Count(x => x.data != null)} users: {oldId} → {newId}");
-
-            // Re-read both files after indexing. Size and mtime alone cannot identify a
-            // rewritten recording or prove that the visible MKV is still our verified file.
             var expected = stagedFile with { Path = final };
+            do
+            {
+                await job.CheckWhenIdle(expected, () => Enabled, inDvrFolder, busy, ct);
+                if (library.FindByPath(final, false)?.Id != item.Id || library.FindByPath(path, false)?.Id != old.Id)
+                    throw new IOException("Library identity changed during replacement");
+                // Playback while waiting may have changed the old item's resume position.
+                int imported = 0;
+                foreach (var user in users.Users)
+                {
+                    var data = userData.GetUserData(user, old);
+                    if (data == null) continue;
+                    // SaveUserData changes Key; don't mutate Jellyfin's cached old user data.
+                    var copy = new UserItemData
+                    {
+                        Key = item.GetUserDataKeys().First(), Played = data.Played,
+                        PlaybackPositionTicks = data.PlaybackPositionTicks, IsFavorite = data.IsFavorite,
+                        PlayCount = data.PlayCount, LastPlayedDate = data.LastPlayedDate, Rating = data.Rating
+                    };
+                    userData.SaveUserData(user, item, copy, UserDataSaveReason.Import, ct);
+                    imported++;
+                }
+                jobs.Log(id, $"Imported user data for {imported} users: {oldId} → {newId}");
+                if (library.FindByPath(final, false)?.Id != item.Id || library.FindByPath(path, false)?.Id != old.Id)
+                    throw new IOException("Library identity changed during import");
+            } while (await busy(ct));
             if (!inDvrFolder() || Source.Inspect(final) != expected || Source.Inspect(path) != source)
-                throw new IOException("File changed during library refresh");
-            var finalHash = await Replacement.Fingerprint(final, ct);
-            var currentHash = await Replacement.Fingerprint(path, ct);
-            active = await busy(ct);
-            if (library.FindByPath(final, false)?.Id != item.Id || library.FindByPath(path, false)?.Id != old.Id)
-                throw new IOException("Library identity changed during replacement");
-            refusal = Replacement.Refusal(Enabled, verification.Passed, active, inDvrFolder(), source,
-                Source.Inspect(path), fingerprint, currentHash, Source.Inspect(final) != expected || outputHash != finalHash);
-            if (refusal != null) throw new IOException(refusal);
+                throw new IOException("File changed before deletion");
             ct.ThrowIfCancellationRequested();
             if (!Enabled) throw new InvalidOperationException("Replacement disabled before deletion");
             // DeleteItem may remove shared sidecars. Remove exactly the TS and let the
@@ -92,15 +94,15 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
             catch (Exception ex) { logger.LogWarning(ex, "Could not notify library about {Path}", path); }
             TransferHealth(id, oldId, path, newId, final, bytes);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && !replacing)
+        {
+            // Still staged; the persistent intent survives shutdown.
+        }
         catch (Exception ex)
         {
             logger.LogError(ex, "Replacement error for {Source} ({Size} bytes) → {Output} ({Bytes} bytes); deleted={Deleted}",
                 path, source.Size, final, bytes, deleted);
             if (!deleted) jobs.Move(id, "replace_failed", ex.Message, output: published ? final : staged);
-        }
-        finally
-        {
-            if (acquired) _gate.Release();
         }
     }
 

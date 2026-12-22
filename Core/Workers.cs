@@ -54,6 +54,44 @@ internal static class WorkerProtocol
 internal sealed record Assignment(Worker? Remote, int Number = 1)
 {
     public string Name => Remote == null ? "local" : Remote.MaxJobs == 1 ? Remote.Name : $"{Remote.Name}#{Number}";
+
+    public bool CancelWhenBusy(bool reachedEncoding) => Remote == null || !reachedEncoding;
+}
+
+// The remote encode is complete. Cancel and retry just the local fallback decoder
+// if playback starts, leaving the parent token and verified candidate path intact.
+internal static class IdleDecode
+{
+    public static async Task<long> Run(Func<CancellationToken, Task<long>> decode,
+        Func<CancellationToken, Task<bool>> busy, CancellationToken ct, int pollMilliseconds = 15000)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            while (await busy(ct)) await Task.Delay(pollMilliseconds, ct);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var work = decode(stop.Token);
+            try
+            {
+                while (!work.IsCompleted)
+                {
+                    if (await Task.WhenAny(work, Task.Delay(pollMilliseconds, ct)) == work) break;
+                    ct.ThrowIfCancellationRequested();
+                    if (await busy(ct)) break;
+                }
+            }
+            finally
+            {
+                if (!work.IsCompleted)
+                {
+                    await stop.CancelAsync();
+                    try { await work; }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                }
+            }
+            if (!work.IsCanceled || !stop.IsCancellationRequested) return await work;
+        }
+    }
 }
 
 internal sealed class WorkerPolicy

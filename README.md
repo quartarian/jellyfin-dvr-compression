@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.4.1.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
+Version 0.5.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -42,10 +42,12 @@ Only `.ts` files under current DVR roots with matching size and modification tim
 two scans qualify. The cutoff also applies to previously queued jobs. It uses the timer's
 `EndDate`, falling back to file modification time, and initializes on the first startup
 after install or upgrade from a version without a cutoff. Eligible jobs run newest first.
-The live API
-and session manager are checked every 15 seconds during work; playback, recording or
-disabling compression interrupts encoding and queues it for a fresh attempt. If publication
-has begun, interruption leaves the original in place and records a replacement failure.
+Playback and active recordings block new jobs. The scheduler checks every 15 seconds
+during work and requeues jobs still probing (including cadence and captions) and all
+local encodes, including local fallback. Once an SSH job reaches `encoding`, it continues
+through download, remux and verification to `staged`. If remote verification needs a
+local video decode, it waits for idle and restarts only that decode if activity resumes.
+Worker health checks, shutdown and disable still apply during playback.
 
 ## SSH workers
 
@@ -98,8 +100,10 @@ x265 medium CRF 21, copying audio, subtitle streams, metadata and chapters. Loca
 After a strict video decode and duration, codec, track and frame checks,
 `.Example.partial.mkv` becomes `.Example.compressed.mkv` beside `Example.ts`.
 For SSH jobs, the server streams the indexed MKV back to the encoding worker for this
-decode, falling back to local verification if the worker is unavailable. A video decode
-failure rejects the job. Copied audio and subtitles are checked by codec, stream count,
+decode. After a transport failure it rechecks worker health and retries once on a fresh
+connection before falling back locally. An abnormal close without a numeric exit status
+is never success; its retry uses one decoder thread. A nonzero FFmpeg exit rejects the
+job without retry. Copied audio and subtitles are checked by codec, stream count,
 packet presence and packet time span. The separate audio-only decode is diagnostic:
 `decision_json.audioDecodeWarnings` counts warning/error log lines, not damaged frames.
 Pre-existing broadcast audio damage alone does not prevent staging or replacement.
@@ -121,7 +125,10 @@ reports captions but no text was extracted. It cannot verify every service or cu
 
 ## Replacement
 
-When enabled at job start and still enabled at publication, the plugin atomically moves
+Replacement must be enabled at job start, staging and publication. A verified job records
+its publish intent in the same database update that marks it `staged`, freeing its encoder
+slot. A single publisher waits for idle and rechecks both SHA-256 hashes, file metadata,
+DVR location, library entry, current settings and destination. It then atomically moves
 the verified hidden file to `Example.mkv` without overwriting any existing destination.
 The original must be indexed. Jellyfin refreshes its parent and has two minutes to find
 the new item. The plugin copies each user's played state, play count, resume position,
@@ -129,11 +136,15 @@ favorite, rating and last-played date **before** removing the original. It check
 files' SHA-256 fingerprints, size and modification time, library identities, DVR root,
 activity and the live setting again before deleting only `Example.ts`. It notifies
 Jellyfin's library monitor rather than using an item deletion that can remove shared
-NFO files or artwork.
+NFO files or artwork. If playback or recording starts during import, both files stay in
+place until idle, then the publisher repeats the checks before deleting the TS.
 
 If those checks or the import fail, `replace_failed` records the reason. Both files
-may be present for inspection. Interrupted replacements are not retried automatically.
-Enabling replacement does not retroactively publish earlier dry runs.
+may be present for inspection. On restart, `staged` jobs with explicit intent resume
+waiting for publication. Jobs already in `replacing` become `replace_failed` for manual
+inspection: the move or deletion may have happened before the interruption. Schema v3
+preserves old jobs and events and defaults all migrated rows to no intent. Enabling
+replacement does not retroactively publish earlier dry runs.
 
 Recording Health sees the new MKV before the TS disappears. After deletion, the plugin
 transfers the report, scans, damage, analysis job and capture references in one
@@ -153,10 +164,10 @@ With Docker and a release build, run
 This starts a disposable offline server, tests access control and configuration,
 and stages synthetic video through the real stability delay (about six minutes).
 Omit `--stage` for a short smoke test. Run again with `--worker` instead of `--stage`
-to build a temporary Alpine OpenSSH/FFmpeg image and run both containers on an internal
+to build a temporary Debian OpenSSH/FFmpeg image and run both containers on an internal
 Docker network. This checks fingerprint discovery, wrong-pin rejection, authenticated
 version reporting, remote staging and the original checksum. Building the image requires
-access to Alpine packages; no SSH ports are published.
+access to Debian packages; no SSH ports are published.
 
 `--replace` builds a real Jellyfin library, injects a synthetic CC1 pop-on caption into
 MPEG-2 picture user data and marks the recording played. It checks that the new MKV
@@ -164,6 +175,9 @@ contains the caption text, the original is gone, the new item is played, and rep
 savings match the sizes. `--stage` damages one AC-3 frame and checks that the warning
 is recorded without rejecting the copy. `--worker` gates two remote encodes on each
 other to verify overlap, then checks both staged outputs and remote video verification.
+Combine `--worker --replace` to report playback of another library item during a slowed
+remote encode. The test checks that the TS remains intact through staging and that
+replacement finishes on the first attempt after playback stops.
 
 ### SSH upload benchmark
 

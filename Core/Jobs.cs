@@ -60,7 +60,7 @@ internal sealed class Jobs(string file)
         using var cmd = db.CreateCommand();
         cmd.CommandText = "PRAGMA user_version";
         var version = (long)cmd.ExecuteScalar()!;
-        if (version > 2) throw new InvalidDataException("Unsupported jobs schema");
+        if (version > 3) throw new InvalidDataException("Unsupported jobs schema");
         cmd.CommandText = "PRAGMA journal_mode=WAL";
         cmd.ExecuteNonQuery();
         using var tx = db.BeginTransaction();
@@ -82,6 +82,7 @@ internal sealed class Jobs(string file)
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 captions TEXT NOT NULL DEFAULT 'unknown', fingerprint TEXT, output_hash TEXT, new_item_id TEXT,
+                publish_intent INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(path,size,mtime)
             );
             CREATE TABLE IF NOT EXISTS job_events(
@@ -93,9 +94,14 @@ internal sealed class Jobs(string file)
                 INSERT INTO job_events(job_id,action,source_size,output_size)
                 VALUES(new.job_id,new.state || coalesce(': ' || new.error,''),new.size,new.output_size);
             END;
-            PRAGMA user_version=2;
+            PRAGMA user_version=3;
             """;
         cmd.ExecuteNonQuery();
+        if (version == 2)
+        {
+            cmd.CommandText = "ALTER TABLE jobs ADD COLUMN publish_intent INTEGER NOT NULL DEFAULT 0";
+            cmd.ExecuteNonQuery();
+        }
         if (version == 1)
         {
             cmd.CommandText = """
@@ -172,6 +178,21 @@ internal sealed class Jobs(string file)
         return result;
     }
 
+    // Only a successful verification can commit a staged row with explicit publish intent.
+    public Publication? NextPublication()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT job_id,path,size,mtime,fingerprint,output_path,output_size,output_hash
+            FROM jobs WHERE state='staged' AND publish_intent=1 ORDER BY updated_at,job_id LIMIT 1
+            """;
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new(r.GetInt64(0), new(r.GetString(1), r.GetInt64(2), r.GetInt64(3)),
+            r.GetString(4), r.GetString(5), r.GetInt64(6), r.GetString(7));
+    }
+
     // Skip and dispatch are competing conditional writes. A stale scheduler snapshot
     // must not start a skipped job or throw and cancel unrelated workers.
     public bool TryClaim(long id, string worker, DateTime cutoff)
@@ -220,7 +241,8 @@ internal sealed class Jobs(string file)
 
     public void Move(long id, string state, string? error = null, Cadence? cadence = null,
         string? decision = null, string? output = null, long? bytes = null,
-        string? captions = null, string? fingerprint = null, string? outputHash = null, string? newItemId = null)
+        string? captions = null, string? fingerprint = null, string? outputHash = null, string? newItemId = null,
+        bool publishIntent = false)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
@@ -229,7 +251,8 @@ internal sealed class Jobs(string file)
                 cadence=coalesce($cadence,cadence), decision_json=coalesce($decision,decision_json),
                 output_path=coalesce($output,output_path), output_size=coalesce($bytes,output_size),
                 captions=coalesce($captions,captions), fingerprint=coalesce($fingerprint,fingerprint),
-                output_hash=coalesce($hash,output_hash), new_item_id=coalesce($newItem,new_item_id)
+                output_hash=coalesce($hash,output_hash), new_item_id=coalesce($newItem,new_item_id),
+                publish_intent=CASE WHEN $next='staged' THEN $intent ELSE publish_intent END
             WHERE job_id=$id AND (
                 (state='queued' AND $next='cancelled') OR
                 (state='probing' AND $next='encoding') OR
@@ -251,6 +274,7 @@ internal sealed class Jobs(string file)
         cmd.Parameters.AddWithValue("$fingerprint", (object?)fingerprint ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$hash", (object?)outputHash ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$newItem", (object?)newItemId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$intent", publishIntent);
         if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException($"Invalid job transition: {id} → {state}");
         if (state != "verifying") _progress.TryRemove(id, out _);
     }

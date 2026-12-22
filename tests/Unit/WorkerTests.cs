@@ -5,6 +5,35 @@ namespace Jellyfin.Plugin.DvrCompression;
 public class WorkerTests
 {
     [Fact]
+    public async Task BusyFallbackWaitsThenRestartsOnlyTheLocalDecoder()
+    {
+        var activity = new Queue<bool>([true, false, true, true, false]);
+        var starts = new List<int>();
+        async Task<long> Decode(CancellationToken ct)
+        {
+            starts.Add(activity.Count);
+            if (starts.Count == 1) await Task.Delay(Timeout.Infinite, ct);
+            return 150;
+        }
+        using var job = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var frames = await IdleDecode.Run(Decode, _ => Task.FromResult(activity.Dequeue()), job.Token, 1);
+        Assert.Equal(150L, frames);
+        Assert.Equal(new[] { 3, 0 }, starts);
+        Assert.False(job.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public void BusyOnlySparesRemoteJobsThatReachedEncoding(bool remote, bool reachedEncoding, bool cancel)
+    {
+        var slot = new Assignment(remote ? new Worker { Name = "z13" } : null);
+        Assert.Equal(cancel, slot.CancelWhenBusy(reachedEncoding));
+    }
+
+    [Fact]
     public void ExecPreservesLiteralArguments()
     {
         var command = WorkerProtocol.Command("/opt/It's FFmpeg/bin/ffmpeg",

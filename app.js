@@ -138,7 +138,8 @@
             for (const job of rows) {
                 const row = body.insertRow();
                 for (const key of ["path", "state", "worker", "progress", "cadence", "captions", "size", "output_size", "saved_bytes", "updated_at", "error"]) {
-                    const value = job[key];
+                    const value = key === "state" && job.state === "staged" && job.publish_intent === 1
+                        ? "staged — Waiting to publish when playback and recording are idle" : job[key];
                     const bytes = ["size", "output_size", "saved_bytes"].includes(key);
                     row.insertCell().textContent = value == null ? "" : bytes ? size(value) : String(value) + (key === "progress" ? "%" : "");
                     if (key === "state") jobAction(row.insertCell(), job);
