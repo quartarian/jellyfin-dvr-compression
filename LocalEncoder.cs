@@ -12,7 +12,10 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
 
     public async Task<Probe> ProbeAsync(string path, CancellationToken ct)
     {
-        var result = await Run(encoder.ProbePath, ["-v", "error", "-show_entries",
+        // FFprobe 8.1 emits closed_captions only during frame analysis. Bound it to
+        // the opening packets; full caption extraction and packet spans are separate.
+        var result = await Run(encoder.ProbePath, ["-v", "error", "-analyze_frames", "-read_intervals", "%+#128",
+            "-threads", _count, "-show_entries",
             "format=duration:stream=index,codec_type,codec_name,field_order,closed_captions", "-of", "json", path], ct);
         using var json = JsonDocument.Parse(result.Text);
         var streams = json.RootElement.GetProperty("streams").EnumerateArray().ToArray();

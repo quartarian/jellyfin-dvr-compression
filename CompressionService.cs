@@ -233,7 +233,7 @@ internal sealed class CompressionService(
 
     private async Task Discover(CompressionConfig settings, CancellationToken ct)
     {
-        // Jellyfin 10.11.6 DefaultLiveTvService excludes Completed from GetTimersAsync,
+        // Jellyfin 12.4 DefaultLiveTvService excludes Completed from GetTimersAsync,
         // and TimerInfoDto has no RecordingPath. Read the built-in DVR's persisted timers.
         var file = Path.Combine(paths.DataPath, "livetv", "timers.json");
         if (!File.Exists(file))

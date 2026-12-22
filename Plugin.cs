@@ -72,7 +72,7 @@ public sealed class Registration : IPluginServiceRegistrator
 
 [ApiController]
 [Route("DvrCompression")]
-[Authorize(Policy = "RequiresElevation")]
+[Authorize(Policy = MediaBrowser.Common.Api.Policies.RequiresElevation)]
 public sealed class CompressionController(IServiceProvider services) : ControllerBase
 {
     [HttpPost("Workers/Test")]

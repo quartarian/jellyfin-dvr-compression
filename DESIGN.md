@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin — design
 
-Jellyfin 10.11.6 server plugin. 24 hours after a DVR recording completes, re-encode the broadcast
+Jellyfin 12.4 server plugin. 24 hours after a DVR recording completes, re-encode the broadcast
 MPEG-TS to HEVC in Matroska at the same resolution, verify the result, swap it into the library and
 delete the original.
 
@@ -61,10 +61,10 @@ unas has no usable hardware HEVC encoder (Trinity HD 7560D), so it is a fallback
 1. Output duration within 1 s of source (or 0.5% for long recordings), expected stream count and
    codecs, every audio track present, non-zero frames, full decode check of the output.
 2. Write `<same basename>.mkv` next to the source via a `.partial` staging name and atomic rename.
-3. Delete the original `.ts` (approved: delete on verification). Keep `.nfo` and images (they key
-   off the basename). Refresh the parent folder so Jellyfin picks up the new file.
-4. Carry over user data (played state, resume position, favorites) from the old item to the new
-   one, and notify Recording Health so its report follows the new item.
+3. Refresh the parent. Require two independent videos, rejecting ambiguous or merged versions.
+   Copy user data and verify it against fresh catalog rows before removing anything.
+4. Recheck identities, files, settings and activity. Delete only the original `.ts`, keeping
+   shared `.nfo` and images. Notify Jellyfin and transfer the Recording Health evidence.
 5. Log every action (source, output, sizes, hashes of decision inputs) to the plugin database.
 
 Safety switch: replacement is enabled explicitly in settings. With it off, the plugin encodes and

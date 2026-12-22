@@ -184,13 +184,13 @@ internal sealed class Jobs(string file)
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
-            SELECT job_id,path,size,mtime,fingerprint,output_path,output_size,output_hash
+            SELECT job_id,path,size,mtime,fingerprint,output_path,output_size,output_hash,item_id
             FROM jobs WHERE state='staged' AND publish_intent=1 ORDER BY updated_at,job_id LIMIT 1
             """;
         using var r = cmd.ExecuteReader();
         if (!r.Read()) return null;
         return new(r.GetInt64(0), new(r.GetString(1), r.GetInt64(2), r.GetInt64(3)),
-            r.GetString(4), r.GetString(5), r.GetInt64(6), r.GetString(7));
+            r.GetString(4), r.GetString(5), r.GetInt64(6), r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8));
     }
 
     // Skip and dispatch are competing conditional writes. A stale scheduler snapshot

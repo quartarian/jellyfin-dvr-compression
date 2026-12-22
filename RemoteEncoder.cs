@@ -47,7 +47,7 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
         };
         client.ConnectionInfo.Timeout = TimeSpan.FromSeconds(10);
         // SSH.NET 2026.0.1 ranks CTR first. Prefer the platform-accelerated AEAD
-        // implementation on .NET 9, retaining the library's other supported choices.
+        // implementation, retaining the library's other supported choices.
         var ciphers = client.ConnectionInfo.Encryptions;
         foreach (var name in new[] { "chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com" })
         {

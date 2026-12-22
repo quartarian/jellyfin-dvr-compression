@@ -1,13 +1,13 @@
 # DVR Compression for Jellyfin
 
-Version 0.5.0.0 targets Jellyfin Server 10.11.6 (.NET 9). **Dry run is the default.**
+Version 0.6.0.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
 
 ## Install
 
-Download the `DvrCompression` CI artifact or build with Python 3 and the .NET 9 or 10 SDK:
+Download the `DvrCompression` CI artifact or build with Python 3 and the .NET 10 SDK:
 
 ```sh
 python3 assemble.py
@@ -15,12 +15,15 @@ dotnet build -c Release
 dotnet test tests/Unit
 ```
 
-Copy **all** `bin/Release/net9.0/*.dll` from a clean build or the artifact into the
+Copy **all** `bin/Release/net10.0/*.dll` from a clean build or the artifact into the
 `DvrCompression` folder under Jellyfin's plugins directory (`/config/plugins/DvrCompression/`
 in Docker). This includes `Jellyfin.Plugin.DvrCompression.dll`, `Renci.SshNet.dll` and
 `BouncyCastle.Cryptography.dll`. The project filters out Jellyfin-provided dependencies.
 Restart Jellyfin. Open **Dashboard → DVR Compression** as an administrator.
-Jellyfin supplies SQLite and its configured FFmpeg/ffprobe. Use FFmpeg 7.1 with
+The Modern and Legacy dashboards use the same configuration XML and schema v3 `jobs.db`.
+Keep a separate pre-upgrade Jellyfin backup for server rollback. The plugin files alone
+cannot roll back Jellyfin's catalog or restore deleted recordings.
+Jellyfin supplies SQLite and FFmpeg/ffprobe 8.1. Use an FFmpeg build with
 `lavfi`, `movie`, EIA-608 decoding and SubRip encoding, and libx265 with `-a53cc` on each encoder.
 The server needs write access to the recording directories and its data directory.
 
@@ -37,7 +40,7 @@ The server needs write access to the recording directories and its data director
 | Local threads | 2 | FFmpeg decoder/filter threads and x265 pool size (1–256). |
 
 Every five minutes while idle, the plugin checks completed built-in DVR timers in
-`<DataPath>/livetv/timers.json`. Jellyfin 10.11.6 omits completed timers from the live API.
+`<DataPath>/livetv/timers.json`. Jellyfin 12.4 omits completed timers from the live API.
 Only `.ts` files under current DVR roots with matching size and modification time across
 two scans qualify. The cutoff also applies to previously queued jobs. It uses the timer's
 `EndDate`, falling back to file modification time, and initializes on the first startup
@@ -118,7 +121,9 @@ timestamps, extracts the 608 compatibility text to a temporary SRT and muxes it 
 the local stream-copy remux. An empty extraction adds no track. Verification requires
 an additional SubRip track whenever extraction succeeded. This pass also runs for SSH jobs.
 
-FFmpeg 7.1's `ccaption` decoder skips native 708 packets. `-a53cc 1` additionally asks
+FFprobe 8.1 requires frame analysis for `closed_captions`. The probe samples the first
+128 packets, including on remote jobs. The full packet-span scan does not decode video.
+FFmpeg's `ccaption` decoder skips native 708 packets. `-a53cc 1` additionally asks
 libx265 to carry the A/53 data inside HEVC SEI. Native 708-only services do not become
 SRT; playback depends on client support. The probe checks for A/53 when the input
 reports captions but no text was extracted. It cannot verify every service or cue.
@@ -131,8 +136,11 @@ slot. A single publisher waits for idle and rechecks both SHA-256 hashes, file m
 DVR location, library entry, current settings and destination. It then atomically moves
 the verified hidden file to `Example.mkv` without overwriting any existing destination.
 The original must be indexed. Jellyfin refreshes its parent and has two minutes to find
-the new item. The plugin copies each user's played state, play count, resume position,
-favorite, rating and last-played date **before** removing the original. It checks both
+the new item. Both paths must resolve to unique, independent videos in the same folder.
+An owned, merged or alternate version can be pruned with its primary, so the plugin
+retains the TS even if the MKV has a different ID in that case. It copies and reads
+back each user's played state, play count, resume position, favorite, rating, stream
+indices and last-played date **before** removing the original. It checks both
 files' SHA-256 fingerprints, size and modification time, library identities, DVR root,
 activity and the live setting again before deleting only `Example.ts`. It notifies
 Jellyfin's library monitor rather than using an item deletion that can remove shared
@@ -160,7 +168,7 @@ and cadence evidence are in `<DataPath>/dvr-compression/jobs.db`.
 ## Integration test
 
 With Docker and a release build, run
-`python3 integration.py jellyfin/jellyfin:10.11.6 bin/Release/net9.0 --stage`.
+`python3 integration.py jellyfin/jellyfin:12.4 bin/Release/net10.0 --stage`.
 This starts a disposable offline server, tests access control and configuration,
 and stages synthetic video through the real stability delay (about six minutes).
 Omit `--stage` for a short smoke test. Run again with `--worker` instead of `--stage`
@@ -178,11 +186,15 @@ other to verify overlap, then checks both staged outputs and remote video verifi
 Combine `--worker --replace` to report playback of another library item during a slowed
 remote encode. The test checks that the TS remains intact through staging and that
 replacement finishes on the first attempt after playback stops.
+Replacement tests force a library rescan and verify user data and Recording Health
+evidence. `--versions` tests refusal for a linked group. With the Playwright dependencies
+installed, `python3 tests/jellyfin_web.py jellyfin/jellyfin:12.4 bin/Release/net10.0`
+exercises worker editing and persistence in Modern and Legacy.
 
 ### SSH upload benchmark
 
 ```sh
-python3 integration.py jellyfin/jellyfin:10.11.6 bin/Release/net9.0 --throughput
+python3 integration.py jellyfin/jellyfin:12.4 bin/Release/net10.0 --throughput
 ```
 
 Run alone to bypass the discovery delay, or combine with `--worker`. The test container

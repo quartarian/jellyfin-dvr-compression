@@ -14,7 +14,8 @@ internal static class Captions
     }
 }
 
-internal sealed record Publication(long Id, Source Original, string Fingerprint, string Staged, long Bytes, string OutputHash)
+internal sealed record Publication(long Id, Source Original, string Fingerprint, string Staged, long Bytes,
+    string OutputHash, string? OriginalItemId = null)
 {
     public string Final => Path.ChangeExtension(Original.Path, ".mkv");
 

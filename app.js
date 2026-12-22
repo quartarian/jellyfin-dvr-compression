@@ -11,7 +11,7 @@
     const list = page.querySelector("#dcWorkers");
     const editors = new Map();
     let config, timer, displayedCutoff;
-    let serial = 0;
+    let serial = 0, generation = 0;
 
     function button(parent, text, action) {
         const node = document.createElement("button", "emby-button");
@@ -127,11 +127,13 @@
     }
 
     async function refresh() {
+        const current = generation;
         try {
             const [rows, saved] = await Promise.all([
                 api.getJSON(api.getUrl("DvrCompression/Jobs")),
                 api.getJSON(api.getUrl("DvrCompression/SavedBytes"))
             ]);
+            if (current !== generation) return;
             page.querySelector("#dcSavings").textContent = "Total space saved: " + size(saved);
             const body = page.querySelector("tbody");
             body.textContent = "";
@@ -147,16 +149,20 @@
             }
             if (!rows.length) body.insertRow().insertCell().textContent = "No jobs yet.";
         } catch (error) {
-            status.textContent = "Could not load jobs: " + error;
+            if (current === generation) status.textContent = "Could not load jobs: " + error;
         }
     }
 
-    page.addEventListener("pageshow", async () => {
+    // Both 12.4 layouts dispatch view events; the page aliases are optional.
+    page.addEventListener("viewshow", async () => {
+        const current = ++generation;
         clearInterval(timer);
         timer = setInterval(refresh, 15000);
         save.disabled = true;
         try {
-            config = await api.getPluginConfiguration(id);
+            const loaded = await api.getPluginConfiguration(id);
+            if (current !== generation) return;
+            config = loaded;
             const utc = new Date(config.CompressRecordedAfter);
             cutoff.value = new Date(utc.getTime() - utc.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
             displayedCutoff = cutoff.value;
@@ -169,11 +175,15 @@
             }
             save.disabled = false;
         } catch (error) {
+            if (current !== generation) return;
             status.textContent = "Could not load configuration: " + error;
         }
         await refresh();
     });
-    page.addEventListener("pagehide", () => clearInterval(timer));
+    page.addEventListener("viewhide", () => {
+        generation++;
+        clearInterval(timer);
+    });
     form.addEventListener("submit", async event => {
         event.preventDefault();
         save.disabled = true;

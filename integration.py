@@ -4,7 +4,9 @@ import atexit
 import json
 from pathlib import Path
 import secrets
+import sqlite3
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -19,7 +21,12 @@ parser.add_argument('--stage', action='store_true')
 parser.add_argument('--worker', action='store_true', help='Stage two recordings concurrently on a disposable SSH worker')
 parser.add_argument('--throughput', action='store_true', help='Benchmark a 1 GiB plugin upload to the test sshd')
 parser.add_argument('--replace', action='store_true', help='Replace a captioned recording in a real library')
+parser.add_argument('--versions', action='store_true', help='Verify refusal for a linked version group')
 args = parser.parse_args()
+if args.versions:
+    if args.worker or args.replace or args.stage:
+        parser.error('--versions is a separate replacement safety test')
+    args.replace = True
 plugin_id = '2c1aa690-6c8c-4b9a-8bdd-cd2ff573bb49'
 config_route = 'Plugins/' + plugin_id + '/Configuration'
 jobs_route = 'DvrCompression/Jobs'
@@ -89,11 +96,13 @@ def execute(*cmd):
 
 
 def api(route, payload=None, code=False):
-    auth = f'MediaBrowser Client="DvrTest", Device="Test", DeviceId="local", Version="1", Token="{token}"'
+    auth = 'MediaBrowser Client="DvrTest", Device="Test", DeviceId="local", Version="1"'
+    if token:
+        auth += f', Token="{token}"'
     opts = ['-o', '/dev/null', '-w', '%{http_code}'] if code else ['-f']
     if payload is not None:
         opts.extend(['-H', 'Content-Type: application/json', '-d', json.dumps(payload)])
-    return execute('curl', '-s', '--max-time', '190' if route == benchmark_route else '30',
+    return execute('curl', '-s', '--max-time', '190' if route in (benchmark_route, 'Library/Refresh') else '30',
                    '-H', 'Authorization: ' + auth, *opts,
                    'http://127.0.0.1:8096/' + route)
 
@@ -190,12 +199,53 @@ def damage_ac3(path):
     assert 'crc mismatch' in decoded.stderr.lower(), decoded.stderr
 
 
+health_db = '/config/data/recording-health/reports.db'
+
+
+def seed_health(item_id, path):
+    # v5 corrected capture statuses; its tables are the same as v4.
+    with TemporaryDirectory() as tmp:
+        file = Path(tmp) / 'reports.db'
+        db = sqlite3.connect(file)
+        with db:
+            db.executescript(Path(__file__).with_name('tests').joinpath('Unit/HealthV4.sql').read_text())
+            db.execute('PRAGMA user_version=5')
+            size = int(execute('stat', '-c', '%s', path))
+            db.execute("INSERT INTO recordings VALUES(?,?,?,'2021-01-01','dvr')", (item_id, path, size))
+            db.execute("INSERT INTO scans VALUES(?,'decode','{}')", (item_id,))
+            db.execute("INSERT INTO damage VALUES(?,2,3,4,5,6)", (item_id,))
+            db.execute("""INSERT INTO captures(capture_id,timer_id,path,started_at,status,item_id,size)
+                          VALUES(7,'test',?,'2021-01-01','completed',?,?)""", (path, item_id, size))
+            db.execute('INSERT INTO samples(capture_id,t,state) VALUES(7,1,2)')
+        db.close()
+        execute('mkdir', '-p', str(Path(health_db).parent))
+        subprocess.run(['docker', 'exec', '-i', container, 'sh', '-ec', 'cat > "$1"', 'fixture', health_db],
+                       input=file.read_bytes(), check=True)
+
+
+def check_health(item_id, path, size):
+    with TemporaryDirectory() as tmp:
+        file = Path(tmp) / 'reports.db'
+        file.write_bytes(subprocess.check_output(['docker', 'exec', container, 'cat', health_db]))
+        db = sqlite3.connect(file)
+        assert db.execute('PRAGMA user_version').fetchone() == (5,)
+        assert not db.execute('PRAGMA foreign_key_check').fetchall()
+        assert db.execute("""SELECT r.item_id,r.path,r.size,c.path,c.size,d.blocks,s.state
+                             FROM recordings r JOIN scans USING(item_id) JOIN damage d USING(item_id)
+                             JOIN captures c USING(item_id) JOIN samples s USING(capture_id)""").fetchall() == [
+                                 (item_id, path, size, path, size, 3, 2)]
+        db.close()
+
+
 def stage(config):
     root = '/config/data/livetv/recordings'
     path = root + ("/O'Brien, DVR [1].ts" if args.replace else '/Sample.ts')
     execute('mkdir', '-p', root)
     if args.replace:
         captioned_video(path)
+        if args.versions:
+            sibling = root + '/Other version.ts'
+            execute('cp', path, sibling)
         if playback:
             movie = root + '/Unrelated movie.ts'
             execute('cp', path, movie)
@@ -203,7 +253,13 @@ def stage(config):
             dict(LibraryOptions=dict(PathInfos=[dict(Path=root)])))
         old = library_item(path)
         api('UserPlayedItems/' + old['Id'] + '?userId=' + admin, {})
-        assert library_item(path)['UserData']['Played']
+        api('UserFavoriteItems/' + old['Id'] + '?userId=' + admin, {})
+        before = library_item(path)['UserData']
+        assert before['Played'] and before['IsFavorite']
+        seed_health(old['Id'], path)
+        if args.versions:
+            other = library_item(sibling)
+            assert api('Videos/MergeVersions?ids=' + old['Id'] + ',' + other['Id'], {}, code=True) == '204'
         if playback:
             movie_id = library_item(movie)['Id']
             playing = dict(ItemId=movie_id, MediaSourceId=movie_id, PlaySessionId=secrets.token_hex(16),
@@ -238,6 +294,22 @@ def stage(config):
         assert all(row['path'] != historical for row in rows), rows
         for job in rows:
             assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job
+            if job['state'] in ('staged', 'replaced', 'replace_failed'):
+                decision = json.loads(job['decision_json'])
+                assert decision['input']['ClosedCaptions'] == args.replace, decision
+                assert len(decision['samples']) == 4
+                for sample in decision['samples']:
+                    assert sum(sample[k] for k in ('Tff', 'Bff', 'Progressive', 'Undetermined')) > 0, sample
+            if args.versions:
+                assert job['path'] == path and job['state'] not in ('replacing', 'replaced'), job
+                if job['state'] == 'replace_failed':
+                    assert 'alternate library version' in job['error'], job
+                    assert execute('sha256sum', path) == originals[path]
+                    execute('test', '-s', sibling)
+                    execute('test', '-s', job['output_path'])
+                    execute('test', '!', '-e', path[:-3] + '.mkv')
+                    check_health(old['Id'], path, job['size'])
+                    return
             assert job['path'] in originals and job['state'] not in ('failed', 'replace_failed'), job
             if playback:
                 assert job['attempts'] <= 1, job
@@ -268,12 +340,25 @@ def stage(config):
                 execute('test', '!', '-e', path)
                 item = library_item(final)
                 assert item['Id'] != old['Id'] and item['UserData']['Played'], item
+                # Force pruning of the missing TS; checking before the rescan alone
+                # would miss an MKV indexed as a dependent of the old item.
+                api('Library/Refresh', {})
+                for _ in range(60):  # The request can return before the scan has pruned the old item.
+                    gone = api('Items/' + old['Id'] + '?userId=' + admin, code=True)
+                    if gone == '404':
+                        break
+                    time.sleep(1)
+                assert gone == '404', gone
+                refreshed = library_item(final)
+                assert refreshed['Id'] == item['Id'] == job['new_item_id'], refreshed
+                for key in ('Played', 'IsFavorite', 'PlayCount', 'PlaybackPositionTicks', 'LastPlayedDate'):
+                    assert refreshed['UserData'].get(key) == before.get(key), (key, before, refreshed)
+                check_health(item['Id'], final, job['output_size'])
                 assert json.loads(api('DvrCompression/SavedBytes')) == job['saved_bytes'] == job['size'] - job['output_size']
                 text = execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-v', 'error', '-i', final, '-map', '0:s:0', '-f', 'srt', '-')
                 assert 'HI' in text, text
                 return
             if job['state'] == 'staged' and not args.replace:
-                decision = json.loads(job['decision_json'])
                 assert decision['videoDecoder'] == ('test-worker' if args.worker else 'local'), decision
                 assert decision['videoFrames'] > 0 and not decision['videoDecodeError'], decision
                 if args.stage:
@@ -312,6 +397,9 @@ try:
     api('Startup/User')
     api('Startup/User', dict(Name='tester', Password=password))
     api('Startup/Complete', {})
+    assert api('Startup/User', code=True) in ('401', '403')
+    assert json.loads(api('System/Info/Public'))['Version'].startswith('12.4.')
+    assert 'ffmpeg version 8.1' in execute('/usr/lib/jellyfin-ffmpeg/ffmpeg', '-version')
     assert api(jobs_route, code=True) in ('401', '403')
     auth = json.loads(api('Users/AuthenticateByName', dict(Username='tester', Pw=password)))
     token, admin = auth['AccessToken'], auth['User']['Id']

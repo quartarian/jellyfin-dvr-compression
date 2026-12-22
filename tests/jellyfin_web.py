@@ -54,26 +54,37 @@ def exercise(pw, base, directory, shots):
     api.post(CONFIG, headers=headers, data=config)
     db_path = directory / 'data/dvr-compression/jobs.db'
     with closing(sqlite3.connect(db_path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        assert db.execute('PRAGMA user_version').fetchone() == (3,)
         db.executemany("""INSERT INTO jobs(path,size,mtime,recorded_end,state,output_size)
                           VALUES(?,4096,1,'2026-01-01T00:00:00Z',?,?)""",
                        [(f'/recordings/{state}.ts', state, 2048 if state == 'replaced' else None)
                         for state in STATES])
 
     browser = pw.chromium.launch()
+    for layout in ('modern', 'mobile-legacy'):
+        check_layout(browser, web=base + '/web/index.html', layout=layout, password=password,
+                     workers=workers, api=api, headers=headers, shots=shots)
+    browser.close()
+
+
+def check_layout(browser, web, layout, password, workers, api, headers, shots):
     page = browser.new_page(viewport={'width': 390, 'height': 844}, device_scale_factor=2)
+    page.add_init_script(f"localStorage.setItem('layout', '{layout}')")
     page.set_default_timeout(15000)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
-    web = base + '/web/index.html'
     page.goto(web)
-    page.locator('input[type=text]:visible').first.fill('tester')
-    password_box = page.locator('input[type=password]:visible').first
+    page.locator('#txtManualName:visible, #loginPage .btnManual:visible').first.wait_for()
+    if not page.locator('#txtManualName').is_visible():
+        page.locator('#loginPage .btnManual').click()
+    page.locator('#txtManualName').fill('tester')
+    password_box = page.locator('#txtManualPassword')
     password_box.fill(password)
     password_box.press('Enter')
     page.wait_for_url('**#/home*')
     page.goto(web + '#/configurationpage?name=DvrCompression')
     # Navigating while the home view is still loading can make Jellyfin Web throw and never
-    # fire pageshow. Load the page directly, as the Recording Health test does.
+    # fire viewshow. Load the page directly, as the Recording Health test does.
     page.reload()
     errors.clear()
     dashboard = page.locator('#DvrCompressionPage')
@@ -83,6 +94,8 @@ def exercise(pw, base, directory, shots):
 
     def check_dashboard():
         expect(dashboard.locator('tbody tr')).to_have_count(3, timeout=15000)
+        assert page.evaluate("localStorage.getItem('layout')") == layout
+        assert page.locator('html').evaluate("el => el.classList.contains('layout-mobile')") == (layout == 'mobile-legacy')
         expect(status).not_to_contain_text('Could not')
         expect(save).to_be_enabled()
         expect(panels).to_have_count(2)
@@ -107,8 +120,8 @@ def exercise(pw, base, directory, shots):
     expect(panels.last.locator('input[id$="MaxJobs"]')).to_have_value('1')
     panels.last.get_by_role('button', name='Remove').click()
     expect(panels).to_have_count(2)
-    workers[1]['MaxJobs'] = 3
-    panels.last.locator('input[id$="MaxJobs"]').fill('3')
+    workers[1]['MaxJobs'] += 1
+    panels.last.locator('input[id$="MaxJobs"]').fill(str(workers[1]['MaxJobs']))
     save.click()
     expect(status).to_have_text('Settings saved.')
     saved = api.get(CONFIG, headers=headers).json()
@@ -118,8 +131,8 @@ def exercise(pw, base, directory, shots):
     if shots:
         shots.mkdir(parents=True, exist_ok=True)
         panels.first.scroll_into_view_if_needed()
-        page.screenshot(path=shots / 'workers.png')
-    browser.close()
+        page.screenshot(path=shots / ('workers-' + layout + '.png'))
+    page.close()
     assert not errors, errors
 
 

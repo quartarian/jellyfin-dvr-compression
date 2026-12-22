@@ -35,7 +35,11 @@ internal static class HealthHandoff
         cmd.Parameters.AddWithValue("$path", oldPath);
         cmd.Parameters.AddWithValue("$output", newPath);
         cmd.Parameters.AddWithValue("$size", size);
-        cmd.CommandText = "SELECT 1 FROM recordings WHERE (item_id=$old AND path<>$path) OR (path=$path AND item_id<>$old)";
+        cmd.CommandText = """
+            SELECT 1 FROM recordings WHERE (item_id=$old AND path<>$path) OR (path=$path AND item_id<>$old)
+            UNION ALL SELECT 1 FROM captures WHERE path=$path AND item_id<>$old
+            UNION ALL SELECT 1 FROM jobs WHERE (item_id=$old AND path<>$path) OR (path=$path AND item_id<>$old)
+            """;
         if (cmd.ExecuteScalar() != null) throw new InvalidDataException("Recording Health identity conflict");
 
         // Keep foreign keys enabled. Both parents must exist while moving the children;

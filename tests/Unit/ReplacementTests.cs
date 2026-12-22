@@ -5,9 +5,9 @@ namespace Jellyfin.Plugin.DvrCompression;
 
 public class ReplacementTests
 {
-    private static long Stage(Jobs jobs, Source source, string output, bool intent)
+    private static long Stage(Jobs jobs, Source source, string output, bool intent, string? itemId = null)
     {
-        jobs.Enqueue(source, null);
+        jobs.Enqueue(source, itemId);
         var (id, _) = Assert.Single(jobs.Pending());
         Assert.True(jobs.TryClaim(id, "z13", DateTime.UnixEpoch));
         jobs.Move(id, "encoding", fingerprint: "source-hash");
@@ -37,11 +37,12 @@ public class ReplacementTests
             Assert.Null(jobs.NextPublication());
             Stage(jobs, new("/dry.ts", 100, DateTime.UtcNow.Ticks), "/.dry.compressed.mkv", false);
             var source = new Source("/publish.ts", 100, DateTime.UtcNow.Ticks);
-            var id = Stage(jobs, source, "/.publish.compressed.mkv", true);
+            var originalId = Guid.NewGuid().ToString("N");
+            var id = Stage(jobs, source, "/.publish.compressed.mkv", true, originalId);
             jobs = new Jobs(file);
             jobs.Initialize();
             jobs.Recover();
-            Assert.Equal(new Publication(id, source, "source-hash", "/.publish.compressed.mkv", 42, "verified-hash"),
+            Assert.Equal(new Publication(id, source, "source-hash", "/.publish.compressed.mkv", 42, "verified-hash", originalId),
                 jobs.NextPublication());
             jobs.Move(id, "replacing");
             jobs.Recover();
@@ -170,6 +171,16 @@ public class ReplacementTests
         Assert.Equal(5L, Sql(db, "SELECT warnings FROM damage WHERE item_id='new'"));
         Assert.Equal(2L, Sql(db, "SELECT state FROM samples JOIN captures USING(capture_id) WHERE item_id='new' AND path='a.mkv' AND size=42"));
         Assert.Equal("done", Sql(db, "SELECT status FROM jobs WHERE item_id='new' AND path='a.mkv' AND size=42"));
+    }
+
+    [Fact]
+    public void ReusedPathCannotStealAnotherItemsCapture()
+    {
+        using var db = Health();
+        Sql(db, "PRAGMA user_version=5; UPDATE captures SET item_id='different'");
+        Assert.Throws<InvalidDataException>(() => HealthHandoff.Transfer(db, "old", "a.ts", "new", "a.mkv", 42));
+        Assert.Equal("different", Sql(db, "SELECT item_id FROM captures JOIN samples USING(capture_id)"));
+        Assert.Equal("old", Sql(db, "SELECT item_id FROM damage"));
     }
 
     [Fact]

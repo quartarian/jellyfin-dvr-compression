@@ -1,4 +1,5 @@
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
@@ -18,21 +19,24 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
     public async Task Publish(Publication job, Func<bool> inDvrFolder,
         Func<CancellationToken, Task<bool>> busy, CancellationToken ct)
     {
-        var (id, source, _, staged, bytes, _) = job;
+        var (id, source, _, staged, bytes, _, originalItemId) = job;
         var path = source.Path;
         var final = job.Final;
         bool replacing = false, published = false, deleted = false;
         try
         {
             Source stagedFile;
-            BaseItem old;
+            Video old;
             Folder parent;
             do
             {
                 stagedFile = await job.CheckWhenIdle(null, () => Enabled, inDvrFolder, busy, ct);
-                old = library.FindByPath(path, false) ?? throw new IOException("Original is not indexed by Jellyfin");
-                if (old.Path != path || old.GetParent() is not Folder folder)
+                old = IndependentVideo(path) ?? throw new IOException("Original is not indexed by Jellyfin");
+                if (originalItemId != null && old.Id.ToString("N") != originalItemId)
+                    throw new IOException("Original library identity changed since discovery");
+                if (old.GetParent() is not Folder folder)
                     throw new IOException("Cannot identify original library folder");
+                if (IndependentVideo(final) != null) throw new IOException("Destination is already indexed");
                 parent = folder;
             } while (await busy(ct));
             var oldId = old.Id.ToString("N");
@@ -54,31 +58,55 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
             if (item.Id == old.Id) throw new IOException("Jellyfin did not create a distinct replacement item");
             var newId = item.Id.ToString("N");
             var expected = stagedFile with { Path = final };
-            do
+            var imported = new Dictionary<Guid, UserItemData>();
+            while (true)
             {
                 await job.CheckWhenIdle(expected, () => Enabled, inDvrFolder, busy, ct);
-                if (library.FindByPath(final, false)?.Id != item.Id || library.FindByPath(path, false)?.Id != old.Id)
-                    throw new IOException("Library identity changed during replacement");
-                // Playback while waiting may have changed the old item's resume position.
-                int imported = 0;
-                foreach (var user in users.Users)
+                // v12 GetUserData reads the supplied item's hydrated rows. Reload after every wait.
+                old = RequireVideo(path, old.Id, parent.Id);
+                item = RequireVideo(final, item.Id, parent.Id);
+                var accounts = users.GetUsers().ToArray();
+                var accountIds = accounts.Select(u => u.Id).ToHashSet();
+                if (accounts.Length == 0 || old.UserData.Any(row => !accountIds.Contains(row.UserId)))
+                    throw new IOException("Cannot account for all recording users");
+                foreach (var user in accounts)
                 {
-                    var data = userData.GetUserData(user, old);
-                    if (data == null) continue;
+                    var data = userData.GetUserData(user, old) ?? throw new IOException("Missing source user data");
+                    // A rescan can reattach old keys, and a user may have played the
+                    // MKV while publication waited. Don't overwrite conflicting history.
+                    if (item.UserData.Any(row => row.UserId == user.Id))
+                    {
+                        var destination = userData.GetUserData(user, item);
+                        if (!SameData(destination, data) && !SameData(destination, imported.GetValueOrDefault(user.Id)))
+                            throw new IOException("Replacement already has conflicting user data");
+                    }
                     // SaveUserData changes Key; don't mutate Jellyfin's cached old user data.
                     var copy = new UserItemData
                     {
                         Key = item.GetUserDataKeys().First(), Played = data.Played,
                         PlaybackPositionTicks = data.PlaybackPositionTicks, IsFavorite = data.IsFavorite,
-                        PlayCount = data.PlayCount, LastPlayedDate = data.LastPlayedDate, Rating = data.Rating
+                        PlayCount = data.PlayCount, LastPlayedDate = data.LastPlayedDate, Rating = data.Rating,
+                        AudioStreamIndex = data.AudioStreamIndex, SubtitleStreamIndex = data.SubtitleStreamIndex
                     };
                     userData.SaveUserData(user, item, copy, UserDataSaveReason.Import, ct);
-                    imported++;
+                    imported[user.Id] = copy;
                 }
-                jobs.Log(id, $"Imported user data for {imported} users: {oldId} → {newId}");
-                if (library.FindByPath(final, false)?.Id != item.Id || library.FindByPath(path, false)?.Id != old.Id)
-                    throw new IOException("Library identity changed during import");
-            } while (await busy(ct));
+                if (await busy(ct)) continue;
+                old = RequireVideo(path, old.Id, parent.Id);
+                item = RequireVideo(final, item.Id, parent.Id);
+                if (old.UserData.Any(row => !accountIds.Contains(row.UserId))) continue;
+                foreach (var user in accounts)
+                {
+                    if (!item.UserData.Any(row => row.UserId == user.Id) ||
+                        !SameData(userData.GetUserData(user, old), userData.GetUserData(user, item)))
+                        throw new IOException("Could not confirm imported user data");
+                }
+                if (await busy(ct)) continue;
+                jobs.Log(id, $"Verified user data for {accounts.Length} users: {oldId} → {newId}");
+                break;
+            }
+            RequireVideo(path, old.Id, parent.Id);
+            RequireVideo(final, item.Id, parent.Id);
             if (!inDvrFolder() || Source.Inspect(final) != expected || Source.Inspect(path) != source)
                 throw new IOException("File changed before deletion");
             ct.ThrowIfCancellationRequested();
@@ -106,7 +134,40 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
         }
     }
 
-    private async Task<BaseItem> Index(Folder parent, string path, CancellationToken ct)
+    private static bool SameData(UserItemData? a, UserItemData? b) =>
+        a != null && b != null && a.Played == b.Played && a.PlayCount == b.PlayCount &&
+        a.PlaybackPositionTicks == b.PlaybackPositionTicks && a.LastPlayedDate == b.LastPlayedDate &&
+        a.IsFavorite == b.IsFavorite && a.Rating == b.Rating && a.AudioStreamIndex == b.AudioStreamIndex &&
+        a.SubtitleStreamIndex == b.SubtitleStreamIndex;
+
+    // FindByPath hides owned/alternate rows and takes the newest match. A hidden
+    // MKV may be pruned with the TS, even when the two rows have distinct IDs.
+    private Video? IndependentVideo(string path)
+    {
+        var matches = library.GetItemList(new InternalItemsQuery
+        {
+            Path = path, IsFolder = false, Limit = 2, GroupByPresentationUniqueKey = false,
+            IncludeAlternateVersions = true, IncludeOwnedItems = true, DtoOptions = new DtoOptions(true)
+        });
+        if (matches.Count == 0) return null;
+        if (matches.Count != 1 || matches[0] is not Video video || video.Path != path ||
+            video.Id == Guid.Empty || !video.IsFileProtocol || video.IsVirtualItem || video.IsShortcut ||
+            video.IsPlaceHolder || video.OwnerId != Guid.Empty || video.PrimaryVersionId.HasValue ||
+            video.LocalAlternateVersions.Length != 0 || video.LinkedAlternateVersions.Length != 0 ||
+            video.GetAllVersions().Count != 1 || library.FindByPath(path, false)?.Id != video.Id)
+            throw new IOException($"Ambiguous, owned or alternate library version: {path}; original retained");
+        return video;
+    }
+
+    private Video RequireVideo(string path, Guid id, Guid parentId)
+    {
+        var video = IndependentVideo(path);
+        if (video == null || video.Id != id || video.ParentId != parentId)
+            throw new IOException($"Library identity or folder changed: {path}");
+        return video;
+    }
+
+    private async Task<Video> Index(Folder parent, string path, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(2));
@@ -117,7 +178,7 @@ internal sealed class LibraryReplacement(Jobs jobs, ILibraryManager library, ILi
                 cancellationToken: timeout.Token).WaitAsync(timeout.Token);
             while (true)
             {
-                if (library.FindByPath(path, false) is { } item && item.Path == path) return item;
+                if (IndependentVideo(path) is { } item) return item;
                 await Task.Delay(1000, timeout.Token);
             }
         }

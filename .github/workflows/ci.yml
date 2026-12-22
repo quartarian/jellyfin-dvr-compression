@@ -20,7 +20,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: DvrCompression
-          path: bin/Release/net9.0/*.dll
+          path: bin/Release/net10.0/*.dll
           if-no-files-found: error
   dashboard:
     runs-on: ubuntu-24.04
@@ -37,11 +37,11 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-test.txt
       - run: python -m playwright install --with-deps chromium --only-shell
-      - run: python tests/jellyfin_web.py jellyfin/jellyfin:10.11.6 "$PWD/package"
+      - run: python tests/jellyfin_web.py jellyfin/jellyfin:12.4 "$PWD/package"
   integration:
     strategy:
       matrix:
-        mode: ['--stage', '--worker --throughput', '--replace', '--worker --replace']
+        mode: ['--stage', '--worker --throughput', '--replace', '--worker --replace', '--versions']
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 15
@@ -51,4 +51,4 @@ jobs:
         with:
           name: DvrCompression
           path: package
-      - run: python3 integration.py jellyfin/jellyfin:10.11.6 package ${{ matrix.mode }}
+      - run: python3 integration.py jellyfin/jellyfin:12.4 package ${{ matrix.mode }}
