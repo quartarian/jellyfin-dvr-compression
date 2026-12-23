@@ -74,9 +74,15 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(web)
+    # The login page can show this button briefly, then open the form itself and hide it again.
     page.locator('#txtManualName:visible, #loginPage .btnManual:visible').first.wait_for()
-    if not page.locator('#txtManualName').is_visible():
-        page.locator('#loginPage .btnManual').click()
+    for _ in range(15):
+        if page.locator('#txtManualName').is_visible():
+            break
+        try:
+            page.locator('#loginPage .btnManual').click(timeout=1000)
+        except Exception:
+            pass
     page.locator('#txtManualName').fill('tester')
     password_box = page.locator('#txtManualPassword')
     password_box.fill(password)
