@@ -47,7 +47,8 @@ unas has no usable hardware HEVC encoder (Trinity HD 7560D), so it is a fallback
 - One job per worker by default. Cancel and requeue on worker loss; never resume partial output.
 - Keep worker reachability separate from CPU and GPU utilization. Apply both limits before
   claiming queued work and recheck before SSH encoding. High load or missing telemetry
-  defers dispatch without starting the outage timer or stopping sibling jobs.
+  defers dispatch without starting the outage timer or stopping sibling jobs. A worker
+  explicitly marked CPU only skips GPU sampling; it still needs a valid CPU reading.
 
 ## Candidate selection
 

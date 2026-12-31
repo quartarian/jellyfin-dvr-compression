@@ -12,6 +12,7 @@ public sealed record Worker
     public string HostKeySha256 { get; set; } = "";
     public string FfmpegPath { get; set; } = "ffmpeg";
     public int Threads { get; set; } = 2;
+    public bool CpuOnly { get; set; }
     private int _maxJobs = 1;
     public int MaxJobs
     {

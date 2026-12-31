@@ -40,8 +40,9 @@ jobs:
       - run: python tests/jellyfin_web.py jellyfin/jellyfin:12.4 "$PWD/package"
   integration:
     strategy:
+      fail-fast: false
       matrix:
-        mode: ['--stage', '--worker --throughput', '--replace', '--worker --replace', '--versions', '--layouts']
+        mode: ['--stage', '--worker --throughput', '--replace', '--worker --replace', '--worker-case defer', '--worker-case outage', '--versions', '--layouts']
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 15

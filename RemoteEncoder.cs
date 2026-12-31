@@ -101,11 +101,12 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
             using var key = LoadKey(worker.PrivateKeyPath);
             using var client = Client(worker, key);
             await client.ConnectAsync(timeout.Token);
-            using var command = client.CreateCommand(WorkerProtocol.Command("sh", ["-c", WorkerLoad.Script]));
+            using var command = client.CreateCommand(WorkerProtocol.Command("sh",
+                ["-c", WorkerLoad.Script, "worker-load", worker.CpuOnly ? "yes" : "no"]));
             await command.ExecuteAsync(timeout.Token);
             ct.ThrowIfCancellationRequested();
             if (command.ExitStatus == 0 && command.ExitSignal == null)
-                return WorkerLoad.Parse(command.Result);
+                return WorkerLoad.Parse(command.Result, worker.CpuOnly);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {

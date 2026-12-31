@@ -36,7 +36,7 @@
           <div class="inputContainer"><input is="emby-input" id="dcWorkerCpu" label="Maximum worker CPU usage (%)" type="number" name="WorkerCpuLimit" min="0" max="100" required></div>
           <div class="inputContainer"><input is="emby-input" id="dcWorkerGpu" label="Maximum worker GPU usage (%)" type="number" name="WorkerGpuLimit" min="0" max="100" required></div>
         </div>
-        <p class="fieldDescription">New SSH encodes wait until both readings are available and at or below these limits. Busy workers stay online. Running encodes continue. Use Test to check current usage.</p>
+        <p class="fieldDescription">New SSH encodes wait until both readings are available and at or below these limits. Busy workers stay online. Running encodes continue. Use Test to check current usage. Select CPU only for a worker without GPU monitoring only if it can encode while its GPU is busy.</p>
         <div id="dcWorkers"></div>
       </div>
       <button is="emby-button" class="raised button-submit block" type="submit" disabled>Save</button>

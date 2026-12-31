@@ -56,11 +56,17 @@
         const enabled = actions.querySelector("input");
         enabled.id = prefix + "Enabled";
         enabled.checked = !!worker.Enabled;
+        const cpuLabel = document.createElement("label");
+        cpuLabel.innerHTML = '<input is="emby-checkbox" type="checkbox"><span>CPU only (ignore GPU activity)</span>';
+        const cpuOnly = cpuLabel.querySelector("input");
+        cpuOnly.id = prefix + "CpuOnly";
+        cpuOnly.checked = !!worker.CpuOnly;
+        actions.appendChild(cpuLabel);
         const message = document.createElement("p");
         message.className = "fieldDescription";
         message.setAttribute("role", "status");
         function read() {
-            const result = {Enabled: enabled.checked};
+            const result = {Enabled: enabled.checked, CpuOnly: cpuOnly.checked};
             for (const [key, input] of Object.entries(controls)) {
                 result[key] = input.type === "number" ? input.valueAsNumber : input.value.trim();
             }
@@ -78,11 +84,13 @@
                 if (data !== JSON.stringify(read())) return;
                 fingerprint = response.Fingerprint;
                 const load = response.Load;
-                let usage = "CPU/GPU readings unavailable — jobs will wait";
+                let usage = cpuOnly.checked ? "CPU reading unavailable — jobs will wait" :
+                    "CPU/GPU readings unavailable — jobs will wait";
                 if (load) {
                     const ready = load.Cpu <= form.elements.WorkerCpuLimit.valueAsNumber &&
-                        load.Gpu <= form.elements.WorkerGpuLimit.valueAsNumber;
-                    usage = `CPU ${load.Cpu.toFixed(1)}%, GPU ${load.Gpu}% — ${ready ? "idle" : "busy"}`;
+                        (cpuOnly.checked || (load.Gpu != null && load.Gpu <= form.elements.WorkerGpuLimit.valueAsNumber));
+                    const gpu = cpuOnly.checked ? "GPU check disabled" : `GPU ${load.Gpu}%`;
+                    usage = `CPU ${load.Cpu.toFixed(1)}%, ${gpu} — ${ready ? "idle" : "busy"}`;
                 }
                 message.textContent = [response.Reachable ? "Connected" : "Not connected",
                     response.Reachable && usage, response.Version, response.UploadCipher, response.Error, fingerprint].filter(Boolean).join(" · ");

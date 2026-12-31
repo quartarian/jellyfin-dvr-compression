@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.7.0.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
+Version 0.7.1.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -75,8 +75,15 @@ Worker health checks, shutdown and disable still apply during playback.
 **Upgrading to 0.7:** the limits apply to existing workers too. Use **Test** to confirm
 both readings. The worker needs Linux `/proc/stat`, a POSIX shell with `head`, `cat`
 and `sleep`, and GPU telemetry from `gpu_busy_percent` in DRM sysfs (AMD) or
-`nvidia-smi` in the SSH account's PATH (NVIDIA). Unsupported, missing or invalid
-readings keep work queued, including on CPU-only workers.
+`nvidia-smi` in the SSH account's PATH (NVIDIA). NVIDIA readings include GPU,
+encoder and decoder utilization. Unsupported video counters marked `N/A` are ignored;
+the GPU counter is required. A driver that rejects the combined query needs an update.
+
+Missing or invalid readings keep jobs queued indefinitely without triggering local
+fallback. For a worker with no GPU or no supported GPU monitoring, select **CPU only
+(ignore GPU activity)** on that worker, test again and save. This option allows work
+even while a GPU is busy. CPU readings are always required. Leave the option off
+to enforce both limits.
 
 With jobs waiting and slots available, each scheduler tick (15 seconds) checks
 each available worker once. CPU usage is the aggregate over two seconds, counting
@@ -224,6 +231,11 @@ savings match the sizes. `--stage` damages one AC-3 frame and checks that the wa
 is recorded without rejecting the copy. `--worker` injects SIGABRT during a sibling
 encode, checks that the sibling stages on its first run, verifies SRT on the recovered
 job, and checks a persistent crash and a filter error both leave originals intact.
+It also simulates a busy NVIDIA encoder before dispatch and during an active encode,
+missing telemetry, a CPU-only worker and an AMD card with an unusable NVIDIA utility.
+`--worker-case defer` checks attempt refunds when load rises after probing and before
+a caption retry. `--worker-case outage` stops a two-slot SSH worker during encoding
+and checks that interrupted jobs requeue and a third job falls back locally.
 Combine `--worker --replace` to report playback of another library item during a slowed
 remote encode. The test checks that the TS remains intact through staging and that
 replacement finishes on the first attempt after playback stops.

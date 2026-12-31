@@ -47,7 +47,7 @@ def exercise(pw, base, directory, shots):
     headers = {'Authorization': auth + ', Token="' + token + '"'}
     workers = [dict(Name=f'Worker {n} & "test"', Host=f'192.0.2.{n}', Port=2200+n, User=f'encoder{n}',
                     PrivateKeyPath=f'key{n}', HostKeySha256='SHA256:' + str(n)*43,
-                    FfmpegPath=f'/opt/{n}/ffmpeg', Threads=4*n, MaxJobs=n, Enabled=False)
+                    FfmpegPath=f'/opt/{n}/ffmpeg', Threads=4*n, MaxJobs=n, Enabled=False, CpuOnly=False)
                for n in (1, 2)]
     config = api.get(CONFIG, headers=headers).json()
     assert config['WorkerCpuLimit'] == config['WorkerGpuLimit'] == 10
@@ -117,7 +117,8 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
                 expect(control).to_have_value(str(worker[key]))
                 expect(control).to_have_attribute('aria-label', label)
                 expect(panel.get_by_text(label, exact=True)).to_be_visible()
-            expect(panel.locator('label input[type=checkbox]')).not_to_be_checked()
+            expect(panel.locator('input[id$="Enabled"]')).not_to_be_checked()
+            expect(panel.locator('input[id$="CpuOnly"]')).to_be_checked(checked=worker['CpuOnly'])
             expect(panel.get_by_text('Enabled', exact=True)).to_be_visible()
         for state in STATES:
             row = dashboard.locator('tbody tr').filter(has_text=f'/recordings/{state}.ts')
@@ -131,6 +132,8 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
     panels.last.get_by_role('button', name='Remove').click()
     expect(panels).to_have_count(2)
     workers[1]['MaxJobs'] += 1
+    workers[1]['CpuOnly'] = not workers[1]['CpuOnly']
+    panels.last.get_by_text('CPU only (ignore GPU activity)', exact=True).click()
     panels.last.locator('input[id$="MaxJobs"]').fill(str(workers[1]['MaxJobs']))
     config.update(WorkerCpuLimit=15, WorkerGpuLimit=5)
     dashboard.locator('#dcWorkerCpu').fill('15')

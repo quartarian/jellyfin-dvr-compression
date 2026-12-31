@@ -7,6 +7,33 @@ public class WorkerLoadTests
     private const string Before = "cpu  200 10 50 2000 20 10 5 2 100 2";
     private const string After = "cpu  202 11 52 2088 22 11 7 4 102 3";
 
+    [Theory]
+    [InlineData("0, 95, 0", 95)]
+    [InlineData("0, N/A, 93", 93)]
+    [InlineData("12, [N/A], N/A", 12)]
+    [InlineData("0, 0, 101", null)]
+    [InlineData("N/A, 0, 0", null)]
+    [InlineData("0, 0", null)]
+    public void NvidiaIncludesVideoEngines(string reading, int? expected)
+    {
+        var load = WorkerLoad.Parse($"{Before}\n2\n{reading}\n{After}\n0\n0, 0, 0");
+        if (expected == null) Assert.Null(load);
+        else Assert.Equal(expected, load!.Gpu);
+    }
+
+    [Fact]
+    public void OnlyExplicitCpuOnlyWorkersAcceptMissingGpu()
+    {
+        string sample = $"{Before}\n{After}";
+        Assert.Null(WorkerLoad.Parse(sample));
+        var cpu = WorkerLoad.Parse(sample, cpuOnly: true);
+        Assert.Equal(new WorkerLoad(10, null), cpu);
+        Assert.True(cpu!.IsIdle(10, 0));
+        Assert.False(cpu.IsIdle(9, 100));
+        Assert.Null(WorkerLoad.Parse($"{Before}\n{Before}", cpuOnly: true));
+        Assert.False(new Worker().CpuOnly);
+    }
+
     [Fact]
     public void CpuUsesTickDeltasAndGpuUsesTheBusiestCardAcrossSamples()
     {

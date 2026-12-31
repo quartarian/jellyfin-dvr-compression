@@ -19,11 +19,16 @@ parser.add_argument('image')
 parser.add_argument('package', type=Path)
 parser.add_argument('--stage', action='store_true')
 parser.add_argument('--worker', action='store_true', help='Exercise parallel encodes and isolated crashes on a disposable SSH worker')
+parser.add_argument('--worker-case', choices=['defer', 'outage'], help='Exercise pre-encode deferrals or worker loss')
 parser.add_argument('--throughput', action='store_true', help='Benchmark a 1 GiB plugin upload to the test sshd')
 parser.add_argument('--replace', action='store_true', help='Replace a captioned recording in a real library')
 parser.add_argument('--versions', action='store_true', help='Verify refusal for a linked version group')
 parser.add_argument('--layouts', action='store_true', help='Replace recordings in mixed-content DVR folders')
 args = parser.parse_args()
+if args.worker_case:
+    if args.replace or args.stage or args.layouts or args.versions:
+        parser.error('--worker-case is a separate staging test')
+    args.worker = True
 if args.layouts:
     if args.worker or args.versions or args.stage:
         parser.error('--layouts requires local replacement')
@@ -37,7 +42,7 @@ config_route = 'Plugins/' + plugin_id + '/Configuration'
 jobs_route = 'DvrCompression/Jobs'
 test_route = 'DvrCompression/Workers/Test'
 benchmark_route = 'DvrCompression/Workers/Throughput'
-parallel = args.worker and not args.replace
+parallel = args.worker and not args.replace and not args.worker_case
 playback = args.worker and args.replace
 network = 'none'
 if args.worker or args.throughput:
@@ -52,11 +57,30 @@ CMD ["sh","-ec","mkdir -p /run/sshd; ssh-keygen -A; exec /usr/sbin/sshd -D -e -o
     atexit.register(docker, 'image', 'rm', image)
     docker('network', 'create', '--internal', network)
     atexit.register(docker, 'network', 'rm', network)
-    worker_id = docker('run', '-d', '--rm', '--network', network, '--network-alias', 'worker', image)
+    sys_class = TemporaryDirectory()
+    atexit.register(sys_class.cleanup)
+    Path(sys_class.name).chmod(0o755)
+    worker_id = docker('run', '-d', '--network', network, '--network-alias', 'worker',
+                       '-v', f'{sys_class.name}:/sys/class:ro', image)
     atexit.register(docker, 'rm', '-f', worker_id)
-    # Supply a controllable GPU on CPU-only CI hosts.
+    # Hide the host's real DRM cards. Simulate a busy video encoder with idle compute.
+    gpu_probe = """#!/bin/sh
+set -eu
+test "$1" = --query-gpu=utilization.gpu,utilization.encoder,utilization.decoder
+test "$2" = --format=csv,noheader,nounits
+test -f /tmp/gpu
+load=$(cat /tmp/gpu)
+if test -f /tmp/count; then
+    n=$(($(cat /tmp/count) + 1))
+    echo "$n" > /tmp/count
+    # The first pair is the claim check, the second is the pre-encode check.
+    case "$n" in 3|4) load=100 ;; esac
+fi
+echo "0, $load, 0"
+"""
     docker('exec', worker_id, 'sh', '-ec',
-           'printf "#!/bin/sh\\ncat /tmp/gpu\\n" > /usr/bin/nvidia-smi; chmod 755 /usr/bin/nvidia-smi; echo 100 > /tmp/gpu')
+           'printf "%s" "$1" > /usr/bin/nvidia-smi; chmod 755 /usr/bin/nvidia-smi; echo 100 > /tmp/gpu; '
+           'chown encode /tmp/gpu', 'fixture', gpu_probe)
     docker('exec', worker_id, 'sh', '-ec',
            'mkdir -m 700 /home/encode/.ssh; ssh-keygen -q -t ed25519 -N "" -f /tmp/test_key; '
            'mv /tmp/test_key.pub /home/encode/.ssh/authorized_keys; chown -R encode:encode /home/encode/.ssh')
@@ -93,6 +117,7 @@ case " $* " in
         touch /tmp/overlap
         kill -ABRT $$ ;;
       damaged:0)
+        echo 100 > /tmp/gpu
         cat "$header" - | /usr/bin/ffmpeg "$@"
         exit $? ;;
       persistent:*) kill -ABRT $$ ;;
@@ -104,12 +129,23 @@ case " $* " in
 esac
 exec /usr/bin/ffmpeg "$@"
 """
-        if playback:
+        if playback or args.worker_case == 'outage':
             # Stretch the actual encode across multiple scheduler ticks, not the
             # health probe or the subsequent verification decode.
             wrapper = """#!/bin/sh
 case " $* " in
   *" libx265 "*) exec /usr/bin/ffmpeg -readrate 0.1 "$@" ;;
+esac
+exec /usr/bin/ffmpeg "$@"
+"""
+        if args.worker_case == 'defer':
+            wrapper = """#!/bin/sh
+case " $* " in
+  *" libx265 "*)
+    echo attempt >> /tmp/encodes
+    echo 100 > /tmp/gpu
+    ulimit -c 0
+    kill -ABRT $$ ;;
 esac
 exec /usr/bin/ffmpeg "$@"
 """
@@ -147,7 +183,7 @@ def connect_worker(config):
                     'umask 077; cat > /config/data/dvr-compression/test_key'], input=key, check=True)
     worker = dict(Name='test-worker', Host='worker', Port=22, User='encode', PrivateKeyPath='test_key',
                   HostKeySha256='', FfmpegPath='/tmp/test-ffmpeg' if args.worker else '/usr/bin/ffmpeg',
-                  Threads=2, MaxJobs=2 if parallel else 1, Enabled=True)
+                  Threads=2, MaxJobs=2 if parallel or args.worker_case == 'outage' else 1, Enabled=True)
     key_path = '/config/data/dvr-compression/test_key'
     execute('chmod', '0644', key_path)
     unsafe = json.loads(api(test_route, worker))
@@ -164,6 +200,21 @@ def connect_worker(config):
     assert connected['Reachable'] and connected['Version'].startswith('ffmpeg version'), connected
     assert connected['UploadCipher'] == 'aes128-gcm@openssh.com', connected
     assert connected['Load']['Gpu'] == 100 and 0 <= connected['Load']['Cpu'] <= 100, connected
+    if parallel:
+        docker('exec', worker_id, 'rm', '/tmp/gpu')
+        missing = json.loads(api(test_route, worker))
+        assert missing['Reachable'] and not missing.get('Load'), missing
+        cpu = json.loads(api(test_route, dict(worker, CpuOnly=True)))
+        assert cpu['Load'].get('Gpu') is None and 0 <= cpu['Load']['Cpu'] <= 100, cpu
+        # A failing NVIDIA utility must not override a valid AMD reading.
+        device = Path(sys_class.name) / 'drm/card1/device'
+        device.mkdir(parents=True)
+        (device / 'vendor').write_text('0x1002\n')
+        (device / 'gpu_busy_percent').write_text('7\n')
+        amd = json.loads(api(test_route, worker))
+        assert amd['Load']['Gpu'] == 7, amd
+        device.parent.rename(Path(sys_class.name) / 'hidden')
+        docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 100 > /tmp/gpu')
     if args.throughput:
         result = json.loads(api(benchmark_route, worker))
         assert result['Bytes'] == 1 << 30 and result['Seconds'] > 0, result
@@ -171,9 +222,11 @@ def connect_worker(config):
         print(f"SSH.NET 1 GiB upload in {result['Seconds']:.2f}s: {rate/1e6:.1f} MB/s "
               f"({rate/2**20:.1f} MiB/s); up={result['UploadCipher']}, down={result['DownloadCipher']}")
     if args.worker:
-        config.update(Workers=[worker], LocalFallbackHours=0, WorkerCpuLimit=100, WorkerGpuLimit=99)
+        config.update(Workers=[worker], LocalFallbackHours=24 if playback else 0, WorkerCpuLimit=100, WorkerGpuLimit=99)
         if not parallel:
-            docker('exec', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
+            docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
+        if args.worker_case == 'defer':
+            docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 0 > /tmp/count')
 
 
 def captioned_video(path, *mux_options):
@@ -409,12 +462,19 @@ def stage(config):
                 timers.append(dict(Id=role, RecordingPath=recording, Status='Completed', EndDate='2021-01-01T00:00:00Z'))
             digest = execute('sh', '-ec', 'head -c 32768 "$1" | sha256sum', 'fixture', recording).split()[0]
             docker('exec', worker_id, 'sh', '-ec', 'echo "$1" > "/tmp/$2"', 'fixture', role, digest)
+    if args.worker_case:
+        for i in range(1 if args.worker_case == 'defer' else 2):
+            extra = root + f'/Other{i}.ts'
+            execute('cp', path, extra)
+            originals[extra] = execute('sha256sum', extra)
+            timers.append(dict(Id=f'extra{i}', RecordingPath=extra, Status='Completed', EndDate='2021-01-01T00:00:00Z'))
     execute('cp', path, '/config/data/outside.ts')
     execute('sh', '-c', 'printf "%s" "$1" > /config/data/livetv/timers.json', 'fixture', json.dumps(timers))
     config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0, CompressRecordedAfter='2021-01-01T00:00:00Z')
     api(config_route, config)
     deadline = time.monotonic() + 510
     waiting_for_gpu = parallel
+    checked_active = disconnected = False
     queued_since = None
     while time.monotonic() < deadline:
         rows = json.loads(api(jobs_route))
@@ -422,8 +482,35 @@ def stage(config):
             assert all(j['state'] == 'queued' and j['attempts'] == 0 for j in rows), rows
             queued_since = queued_since or time.monotonic()
             if time.monotonic() - queued_since >= 20:
-                docker('exec', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
+                docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
                 waiting_for_gpu = False
+        if parallel and not checked_active and any(j['path'] == second and j['state'] == 'staged' for j in rows):
+            assert all(j['state'] == 'queued' and j['attempts'] == 0 for j in rows if j['path'] in failures), rows
+            if any(j['path'] == path and j['state'] == 'staged' for j in rows):
+                assert docker('exec', worker_id, 'cat', '/tmp/gpu') == '100'
+                docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
+                checked_active = True
+        if args.worker_case:
+            assert not any(j['state'] == 'failed' for j in rows), rows
+            if args.worker_case == 'defer':
+                deferred = [j for j in rows if j['state'] == 'queued' and 'Waiting for idle worker' in (j['error'] or '')]
+                if len(deferred) == 2:
+                    first, retry = sorted(deferred, key=lambda j: j['attempts'])
+                    assert first['attempts'] == 0 and retry['attempts'] == 1, rows
+                    assert json.loads(retry['decision_json'])['captionWarning'] == retry['captions'], retry
+                    assert docker('exec', worker_id, 'cat', '/tmp/encodes') == 'attempt'
+                    for j in deferred:
+                        execute('test', '!', '-e', root + '/.' + Path(j['path']).stem + '.partial.mkv')
+                    return
+            elif not disconnected and sum(j['state'] == 'encoding' for j in rows) == 2:
+                docker('stop', '-t', '1', worker_id)
+                disconnected = True
+            elif disconnected and any(j['worker'] == 'local' and j['state'] == 'staged' for j in rows):
+                interrupted = [j for j in rows if j['state'] == 'queued' and j['attempts'] == 0]
+                assert len(interrupted) == 2 and all('unavailable' in j['error'] for j in interrupted), rows
+                return
+            time.sleep(2)
+            continue
         assert all(row['path'] != historical for row in rows), rows
         for job in rows:
             assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job
@@ -531,6 +618,7 @@ def stage(config):
             expected = {'test-worker#1', 'test-worker#2'} if parallel else {'local'}
             assert {j['worker'] for j in rows} == expected, rows
             if parallel:
+                assert checked_active
                 docker('exec', worker_id, 'test', '-e', '/tmp/overlap')
                 for role, runs in [('healthy', ['1']), ('damaged', ['1', '0']), ('persistent', ['1', '0']), ('filter', ['1'])]:
                     assert docker('exec', worker_id, 'cat', f'/tmp/{role}.runs').splitlines() == runs, rows
