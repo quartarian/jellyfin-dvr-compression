@@ -19,6 +19,18 @@ public sealed class CompressionConfig : BasePluginConfiguration
     public int HealthTimeoutHours { get; set; } = 72;
     public int LocalFallbackHours { get; set; } = 12;
     public int LocalThreads { get; set; } = 2;
+    private int _workerCpuLimit = 10, _workerGpuLimit = 10;
+    public int WorkerCpuLimit
+    {
+        get => _workerCpuLimit;
+        set => _workerCpuLimit = Math.Clamp(value, 0, 100);
+    }
+    public int WorkerGpuLimit
+    {
+        get => _workerGpuLimit;
+        set => _workerGpuLimit = Math.Clamp(value, 0, 100);
+    }
+    internal bool CanDispatch(WorkerLoad? load) => load?.IsIdle(WorkerCpuLimit, WorkerGpuLimit) == true;
     public List<Worker> Workers { get; set; } = [];
 }
 
@@ -79,7 +91,11 @@ public sealed class CompressionController(IServiceProvider services) : Controlle
     public async Task<IActionResult> TestWorker([FromBody] Worker worker, CancellationToken ct)
     {
         Response.Headers.CacheControl = "no-store";
-        return Ok(await services.GetRequiredService<RemoteEncoder>().Test(worker, ct));
+        var remote = services.GetRequiredService<RemoteEncoder>();
+        var test = await remote.Test(worker, ct);
+        if (test.Reachable)
+            test = test with { Load = await remote.MeasureLoad(worker, ct) };
+        return Ok(test);
     }
 
     [HttpPost("Workers/Throughput")]

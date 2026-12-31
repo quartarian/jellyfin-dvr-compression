@@ -32,6 +32,11 @@
           <button is="emby-button" type="button" class="raised" id="dcAdd">Add worker</button>
         </div>
         <p class="fieldDescription">Workers are preferred in list order. Place each key in the dvr-compression data directory with mode 0600. Verify the fingerprint with the worker administrator before pinning, then test again and save.</p>
+        <div class="fields">
+          <div class="inputContainer"><input is="emby-input" id="dcWorkerCpu" label="Maximum worker CPU usage (%)" type="number" name="WorkerCpuLimit" min="0" max="100" required></div>
+          <div class="inputContainer"><input is="emby-input" id="dcWorkerGpu" label="Maximum worker GPU usage (%)" type="number" name="WorkerGpuLimit" min="0" max="100" required></div>
+        </div>
+        <p class="fieldDescription">New SSH encodes wait until both readings are available and at or below these limits. Busy workers stay online. Running encodes continue. Use Test to check current usage.</p>
         <div id="dcWorkers"></div>
       </div>
       <button is="emby-button" class="raised button-submit block" type="submit" disabled>Save</button>

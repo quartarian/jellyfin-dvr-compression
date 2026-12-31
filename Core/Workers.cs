@@ -106,6 +106,17 @@ internal sealed class WorkerPolicy
 {
     private DateTimeOffset? _offlineSince;
 
+    // Apply load only after availability has accounted for outages. Sample each
+    // worker once per dispatch cycle, even when it has multiple free slots.
+    public static async Task<Assignment[]> ReadySlots(IEnumerable<Assignment> available,
+        Func<Worker, Task<bool>> idle)
+    {
+        var slots = available.ToArray();
+        var checks = slots.Select(s => s.Remote).OfType<Worker>().Distinct().ToDictionary(w => w, idle);
+        await Task.WhenAll(checks.Values);
+        return slots.Where(s => s.Remote == null || checks[s.Remote].Result).ToArray();
+    }
+
     public IEnumerable<Assignment> Available(IEnumerable<Worker> workers, Func<Worker, bool> healthy,
         ISet<string> busy, DateTimeOffset now, int fallbackHours)
     {

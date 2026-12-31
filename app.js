@@ -77,8 +77,15 @@
                     dataType: "json", contentType: "application/json", data: data});
                 if (data !== JSON.stringify(read())) return;
                 fingerprint = response.Fingerprint;
+                const load = response.Load;
+                let usage = "CPU/GPU readings unavailable — jobs will wait";
+                if (load) {
+                    const ready = load.Cpu <= form.elements.WorkerCpuLimit.valueAsNumber &&
+                        load.Gpu <= form.elements.WorkerGpuLimit.valueAsNumber;
+                    usage = `CPU ${load.Cpu.toFixed(1)}%, GPU ${load.Gpu}% — ${ready ? "idle" : "busy"}`;
+                }
                 message.textContent = [response.Reachable ? "Connected" : "Not connected",
-                    response.Version, response.UploadCipher, response.Error, fingerprint].filter(Boolean).join(" · ");
+                    response.Reachable && usage, response.Version, response.UploadCipher, response.Error, fingerprint].filter(Boolean).join(" · ");
                 pin.hidden = !fingerprint || fingerprint === controls.HostKeySha256.value;
             } catch (error) {
                 message.textContent = "Test failed: " + error;

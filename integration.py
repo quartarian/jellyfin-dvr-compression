@@ -54,6 +54,9 @@ CMD ["sh","-ec","mkdir -p /run/sshd; ssh-keygen -A; exec /usr/sbin/sshd -D -e -o
     atexit.register(docker, 'network', 'rm', network)
     worker_id = docker('run', '-d', '--rm', '--network', network, '--network-alias', 'worker', image)
     atexit.register(docker, 'rm', '-f', worker_id)
+    # Supply a controllable GPU on CPU-only CI hosts.
+    docker('exec', worker_id, 'sh', '-ec',
+           'printf "#!/bin/sh\\ncat /tmp/gpu\\n" > /usr/bin/nvidia-smi; chmod 755 /usr/bin/nvidia-smi; echo 100 > /tmp/gpu')
     docker('exec', worker_id, 'sh', '-ec',
            'mkdir -m 700 /home/encode/.ssh; ssh-keygen -q -t ed25519 -N "" -f /tmp/test_key; '
            'mv /tmp/test_key.pub /home/encode/.ssh/authorized_keys; chown -R encode:encode /home/encode/.ssh')
@@ -160,6 +163,7 @@ def connect_worker(config):
     connected = json.loads(api(test_route, worker))
     assert connected['Reachable'] and connected['Version'].startswith('ffmpeg version'), connected
     assert connected['UploadCipher'] == 'aes128-gcm@openssh.com', connected
+    assert connected['Load']['Gpu'] == 100 and 0 <= connected['Load']['Cpu'] <= 100, connected
     if args.throughput:
         result = json.loads(api(benchmark_route, worker))
         assert result['Bytes'] == 1 << 30 and result['Seconds'] > 0, result
@@ -167,7 +171,9 @@ def connect_worker(config):
         print(f"SSH.NET 1 GiB upload in {result['Seconds']:.2f}s: {rate/1e6:.1f} MB/s "
               f"({rate/2**20:.1f} MiB/s); up={result['UploadCipher']}, down={result['DownloadCipher']}")
     if args.worker:
-        config.update(Workers=[worker], LocalFallbackHours=24)
+        config.update(Workers=[worker], LocalFallbackHours=0, WorkerCpuLimit=100, WorkerGpuLimit=99)
+        if not parallel:
+            docker('exec', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
 
 
 def captioned_video(path, *mux_options):
@@ -408,8 +414,16 @@ def stage(config):
     config.update(Enabled=True, ReplaceOriginals=args.replace, DelayHours=0, CompressRecordedAfter='2021-01-01T00:00:00Z')
     api(config_route, config)
     deadline = time.monotonic() + 510
+    waiting_for_gpu = parallel
+    queued_since = None
     while time.monotonic() < deadline:
         rows = json.loads(api(jobs_route))
+        if waiting_for_gpu and rows:
+            assert all(j['state'] == 'queued' and j['attempts'] == 0 for j in rows), rows
+            queued_since = queued_since or time.monotonic()
+            if time.monotonic() - queued_since >= 20:
+                docker('exec', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
+                waiting_for_gpu = False
         assert all(row['path'] != historical for row in rows), rows
         for job in rows:
             assert job['recorded_end'].startswith('2021-01-01T00:00:00'), job

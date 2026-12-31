@@ -8,7 +8,7 @@ using Renci.SshNet;
 namespace Jellyfin.Plugin.DvrCompression;
 
 internal sealed record WorkerTest(bool Reachable, string? Fingerprint, string? Version, string? Error,
-    string? UploadCipher = null, string? DownloadCipher = null);
+    string? UploadCipher = null, string? DownloadCipher = null, WorkerLoad? Load = null);
 internal sealed record ThroughputResult(long Bytes, double Seconds, string? UploadCipher, string? DownloadCipher);
 internal sealed class WorkerFailure(string message, Exception cause) : IOException(message, cause) { }
 internal sealed class TransferFailure(string message, Exception cause) : IOException(message, cause) { }
@@ -90,6 +90,28 @@ internal sealed class RemoteEncoder(IApplicationPaths paths, ILogger<RemoteEncod
                 ? "Host key missing or mismatched; authentication refused" : ex.Message;
             return new(false, fingerprint, null, reason);
         }
+    }
+
+    public async Task<WorkerLoad?> MeasureLoad(Worker worker, CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            using var key = LoadKey(worker.PrivateKeyPath);
+            using var client = Client(worker, key);
+            await client.ConnectAsync(timeout.Token);
+            using var command = client.CreateCommand(WorkerProtocol.Command("sh", ["-c", WorkerLoad.Script]));
+            await command.ExecuteAsync(timeout.Token);
+            ct.ThrowIfCancellationRequested();
+            if (command.ExitStatus == 0 && command.ExitSignal == null)
+                return WorkerLoad.Parse(command.Result);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogDebug(ex, "Could not read CPU/GPU load on {Worker}", worker.Name);
+        }
+        return null;
     }
 
     public async Task<ThroughputResult> Benchmark(Worker worker, CancellationToken ct)

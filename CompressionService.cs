@@ -135,15 +135,26 @@ internal sealed class CompressionService(
                         nextScan = DateTime.UtcNow.AddMinutes(5);
                         _eligible.Clear();
                         await Discover(settings, stoppingToken);
-                        if (_eligible.Count != 0 && await Busy(stoppingToken))
-                        {
-                            foreach (var item in running.Values) item.OnBusy();
-                            continue;
-                        }
                     }
 
-                    foreach (var slot in slots)
+                    if (_eligible.Count == 0) continue;
+                    var ready = await WorkerPolicy.ReadySlots(slots, async worker =>
                     {
+                        var load = await remote.MeasureLoad(worker, stoppingToken);
+                        if (settings.CanDispatch(load)) return true;
+                        if (scan) logger.LogInformation("Waiting for idle SSH worker {Worker}: {Load}",
+                            worker.Name, load?.ToString() ?? "CPU/GPU readings unavailable");
+                        return false;
+                    });
+                    if (ready.Length == 0 || Config != settings) continue;
+                    if (await Busy(stoppingToken))
+                    {
+                        foreach (var item in running.Values) item.OnBusy();
+                        continue;
+                    }
+                    foreach (var slot in ready)
+                    {
+                        if (_eligible.Count == 0) break;
                         CancellationTokenSource? outage = null;
                         if (slot.Remote is { } remoteWorker)
                         {
@@ -339,6 +350,18 @@ internal sealed class CompressionService(
         }
     }
 
+    // Probing and caption extraction can take minutes. A deferral refunds the
+    // claim and returns the job to discovery without signalling a worker outage.
+    private async Task<bool> RecheckLoad(long id, Worker worker, CancellationToken ct)
+    {
+        var load = await remote.MeasureLoad(worker, ct);
+        ct.ThrowIfCancellationRequested();
+        if (Config is { Enabled: true } current && current.Workers.Contains(worker) && current.CanDispatch(load))
+            return true;
+        jobs.Move(id, "queued", $"Waiting for idle worker {worker.Name}: {load?.ToString() ?? "CPU/GPU readings unavailable"}");
+        return false;
+    }
+
     private async Task ProcessJob(long id, Source source, CompressionConfig settings, Running running,
         CancellationTokenSource? outage, bool captionRetry, CancellationToken ct)
     {
@@ -368,6 +391,7 @@ internal sealed class CompressionService(
             var extracted = await runner.ExtractCaptions(path, srt, ct);
             string? captionWarning = captionRetry ? EncoderArguments.CaptionWarning : null;
             var captions = captionWarning ?? (extracted ? "SRT extracted" : input.ClosedCaptions ? "A/53 only" : "none");
+            if (slot.Remote is { } target && !await RecheckLoad(id, target, ct)) return;
             if (await Busy(ct)) running.OnBusy();
             running.BeginEncoding(() => jobs.Move(id, "encoding", cadence: cadence,
                 decision: JsonSerializer.Serialize(new { input, samples, fingerprint, captionWarning }),
@@ -387,6 +411,7 @@ internal sealed class CompressionService(
                 catch (AbnormalExit ex) when (!captionRetry)
                 {
                     if (!jobs.StartCaptionRetry(id)) throw;
+                    if (!await RecheckLoad(id, worker, ct)) return;
                     captionWarning = EncoderArguments.CaptionWarning;
                     jobs.Log(id, $"{ex.Message}; retrying once: {captionWarning}");
                     await remote.Encode(worker, path, partial, cadence, Report, ct, embedCaptions: false);

@@ -50,6 +50,7 @@ def exercise(pw, base, directory, shots):
                     FfmpegPath=f'/opt/{n}/ffmpeg', Threads=4*n, MaxJobs=n, Enabled=False)
                for n in (1, 2)]
     config = api.get(CONFIG, headers=headers).json()
+    assert config['WorkerCpuLimit'] == config['WorkerGpuLimit'] == 10
     config.update(Enabled=False, Workers=workers, DelayHours=17)
     api.post(CONFIG, headers=headers, data=config)
     db_path = directory / 'data/dvr-compression/jobs.db'
@@ -68,6 +69,7 @@ def exercise(pw, base, directory, shots):
 
 
 def check_layout(browser, web, layout, password, workers, api, headers, shots):
+    config = api.get(CONFIG, headers=headers).json()
     page = browser.new_page(viewport={'width': 390, 'height': 844}, device_scale_factor=2)
     page.add_init_script(f"localStorage.setItem('layout', '{layout}')")
     page.set_default_timeout(15000)
@@ -106,6 +108,8 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
         expect(save).to_be_enabled()
         expect(panels).to_have_count(2)
         expect(dashboard.locator('#dcDelay')).to_have_value('17')
+        expect(dashboard.locator('#dcWorkerCpu')).to_have_value(str(config['WorkerCpuLimit']))
+        expect(dashboard.locator('#dcWorkerGpu')).to_have_value(str(config['WorkerGpuLimit']))
         for i, worker in enumerate(workers):
             panel = panels.nth(i)
             for key, label in LABELS.items():
@@ -128,10 +132,14 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
     expect(panels).to_have_count(2)
     workers[1]['MaxJobs'] += 1
     panels.last.locator('input[id$="MaxJobs"]').fill(str(workers[1]['MaxJobs']))
+    config.update(WorkerCpuLimit=15, WorkerGpuLimit=5)
+    dashboard.locator('#dcWorkerCpu').fill('15')
+    dashboard.locator('#dcWorkerGpu').fill('5')
     save.click()
     expect(status).to_have_text('Settings saved.')
     saved = api.get(CONFIG, headers=headers).json()
     assert saved['Workers'] == workers and saved['DelayHours'] == 17, saved
+    assert saved['WorkerCpuLimit'] == 15 and saved['WorkerGpuLimit'] == 5, saved
     page.reload()
     check_dashboard()
     if shots:

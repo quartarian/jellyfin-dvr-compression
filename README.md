@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.6.3.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
+Version 0.7.0.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -38,6 +38,8 @@ The server needs write access to the recording directories and its data director
 | Recording Health timeout | 72 h | Maximum age since last write to wait for a decode scan, even for damaged media. No wait if the reports database is absent. |
 | Local fallback | 12 h | Continuous outage required before starting a local job. With no enabled workers, local-only mode starts immediately. |
 | Local threads | 2 | FFmpeg decoder/filter threads and x265 pool size (1–256). |
+| Maximum worker CPU usage | 10% | Maximum aggregate CPU utilization on the SSH worker before starting a job. |
+| Maximum worker GPU usage | 10% | Maximum observed GPU utilization on the SSH worker before starting a job. |
 
 Every five minutes while idle, the plugin checks completed built-in DVR timers in
 `<DataPath>/livetv/timers.json`. Jellyfin 12.4 omits completed timers from the live API.
@@ -69,6 +71,22 @@ Worker health checks, shutdown and disable still apply during playback.
    source, then choose **Pin this fingerprint**. Test again to confirm the FFmpeg version,
    enable the worker and save. The admin-only `POST /DvrCompression/Workers/Test` accepts
    one worker object and does not save settings.
+
+**Upgrading to 0.7:** the limits apply to existing workers too. Use **Test** to confirm
+both readings. The worker needs Linux `/proc/stat`, a POSIX shell with `head`, `cat`
+and `sleep`, and GPU telemetry from `gpu_busy_percent` in DRM sysfs (AMD) or
+`nvidia-smi` in the SSH account's PATH (NVIDIA). Unsupported, missing or invalid
+readings keep work queued, including on CPU-only workers.
+
+With jobs waiting and slots available, each scheduler tick (15 seconds) checks
+each available worker once. CPU usage is the aggregate over two seconds, counting
+I/O wait as idle. GPU usage is the highest reading across cards at either end of
+the interval. A worker qualifies when both values are at or below their respective
+limits. Other idle workers can still take jobs. A second check immediately before
+each SSH encode, including a caption retry, catches load changes during local probing.
+If that check fails the job returns to the queue with its attempt refunded and is
+eligible at the next five-minute discovery scan. Changes in load leave running
+encodes and verification alone. Local encoding has no worker load check.
 
 Slots fill in worker list order. A pinned connection and `ffmpeg -version` are checked
 every five minutes while enabled. Busy workers still count as online. The outage timer

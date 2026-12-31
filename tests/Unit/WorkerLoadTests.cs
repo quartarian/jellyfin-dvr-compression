@@ -1,0 +1,61 @@
+using Xunit;
+
+namespace Jellyfin.Plugin.DvrCompression;
+
+public class WorkerLoadTests
+{
+    private const string Before = "cpu  200 10 50 2000 20 10 5 2 100 2";
+    private const string After = "cpu  202 11 52 2088 22 11 7 4 102 3";
+
+    [Fact]
+    public void CpuUsesTickDeltasAndGpuUsesTheBusiestCardAcrossSamples()
+    {
+        var load = WorkerLoad.Parse($"{Before}\n10\n2\n{After}\n3\n8\n");
+        Assert.Equal(new WorkerLoad(10, 10), load);
+        Assert.True(load!.IsIdle(10, 10));
+        Assert.False(load.IsIdle(9, 10));
+        Assert.False(load.IsIdle(10, 9));
+        Assert.False((load with { Cpu = 10.01 }).IsIdle(10, 10));
+        Assert.Equal(95, WorkerLoad.Parse($"{Before}\n0\n{After}\n95")!.Gpu);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(Before + "\n" + After)]
+    [InlineData(Before + "\n0\n" + After)]
+    [InlineData(Before + "\n0\n" + After + "\nN/A")]
+    [InlineData(Before + "\n0\n" + After + "\n101")]
+    [InlineData(Before + "\n-1\n" + After + "\n0")]
+    [InlineData(Before + "\n0\n" + Before + "\n0")]
+    [InlineData(After + "\n0\n" + Before + "\n0")]
+    [InlineData("cpu 0 1\n0\n" + After + "\n0")]
+    [InlineData("cpu a 1 0 0 0 0 0 0\n0\n" + After + "\n0")]
+    public void MissingOrInvalidReadingsCannotQualifyAsIdle(string text) =>
+        Assert.Null(WorkerLoad.Parse(text));
+
+    [Fact]
+    public async Task BusyWorkersStayOnlineAndFreeSlotsShareAFreshReading()
+    {
+        var first = new Worker { Name = "a", Enabled = true, MaxJobs = 3 };
+        var second = new Worker { Name = "b", Enabled = true };
+        var policy = new WorkerPolicy();
+        var now = DateTimeOffset.UnixEpoch;
+        var checks = new List<string>();
+        Task<Assignment[]> Ready(bool firstIdle, bool secondIdle) =>
+            WorkerPolicy.ReadySlots(policy.Available([first, second], _ => true, new HashSet<string>(), now, 0), w =>
+            {
+                checks.Add(w.Name);
+                return Task.FromResult(w == first ? firstIdle : secondIdle);
+            });
+
+        Assert.Empty(await Ready(false, false));
+        Assert.Equal(new[] { "a", "b" }, checks);
+        now = now.AddDays(1);
+        Assert.Equal("b", Assert.Single(await Ready(false, true)).Name);
+        Assert.Equal(new[] { "a#1", "a#2", "a#3", "b" }, (await Ready(true, true)).Select(s => s.Name));
+        Assert.Equal(6, checks.Count);
+        var fallback = policy.Available([first, second], _ => false, new HashSet<string>(), now, 0);
+        Assert.Equal("local", Assert.Single(await WorkerPolicy.ReadySlots(fallback,
+            _ => throw new InvalidOperationException("Local job requested SSH readings"))).Name);
+    }
+}
