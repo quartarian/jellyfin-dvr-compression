@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.7.1.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
+Version 0.7.2.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -37,9 +37,17 @@ The server needs write access to the recording directories and its data director
 | Delay | 24 h | Minimum age since the `.ts` file's last write. |
 | Recording Health timeout | 72 h | Maximum age since last write to wait for a decode scan, even for damaged media. No wait if the reports database is absent. |
 | Local fallback | 12 h | Continuous outage required before starting a local job. With no enabled workers, local-only mode starts immediately. |
-| Local threads | 2 | FFmpeg decoder/filter threads and x265 pool size (1–256). |
+| Local threads | 2 | FFmpeg decoder/filter threads and x265 pool size (1–256). Also sets the size of the shared CPU set on Linux with taskset. |
 | Maximum worker CPU usage | 10% | Maximum aggregate CPU utilization on the SSH worker before starting a job. |
 | Maximum worker GPU usage | 10% | Maximum observed GPU utilization on the SSH worker before starting a job. |
+
+On Linux the plugin starts its local FFmpeg and FFprobe commands with `/usr/bin/nice -n 19`
+before they create threads. This requires GNU `nice` (included in Jellyfin's Docker
+image). When `/usr/bin/taskset` is available, all these commands share the last
+`Local threads` logical CPUs allowed to Jellyfin, including local probes and
+verification for SSH jobs. For example, two threads on CPUs 0–3 selects CPUs 2–3.
+Niceness controls priority under contention; the selected CPUs can still reach
+100% utilization. These settings leave Jellyfin playback and SSH processes alone.
 
 Every five minutes while idle, the plugin checks completed built-in DVR timers in
 `<DataPath>/livetv/timers.json`. Jellyfin 12.4 omits completed timers from the live API.

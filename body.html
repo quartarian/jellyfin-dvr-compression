@@ -26,6 +26,7 @@
         <div class="inputContainer"><input is="emby-input" id="dcFallback" label="Local fallback after (hours)" type="number" name="LocalFallbackHours" required min="0"></div>
         <div class="inputContainer"><input is="emby-input" id="dcThreads" label="Local threads" type="number" name="LocalThreads" min="1" max="256" required></div>
       </div>
+      <p class="fieldDescription">On Linux, local FFmpeg and FFprobe run at nice +19 (lowest priority). With taskset installed, Local threads also limits the logical CPUs shared by these processes.</p>
       <div class="verticalSection verticalSection-extrabottompadding">
         <div class="sectionTitleContainer">
           <h2 class="sectionTitle">SSH workers</h2>

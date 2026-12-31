@@ -145,17 +145,12 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
     public async Task<long> DecodeVideo(string path, CancellationToken ct) =>
         (await Run(encoder.EncoderPath, DecodeArguments.Video(path, threads), ct)).Frames;
 
-    private static async Task<(string Text, long Frames)> Run(
+    private async Task<(string Text, long Frames)> Run(
         string executable, IEnumerable<string> arguments, CancellationToken ct, Action<string>? report = null,
         Action<string>? diagnostic = null, Action<string>? packet = null)
     {
         ct.ThrowIfCancellationRequested();
-        var start = new ProcessStartInfo(executable)
-        {
-            UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        foreach (var arg in arguments) start.ArgumentList.Add(arg);
+        var start = LocalProcess.StartInfo(executable, arguments, threads);
         using var process = Process.Start(start) ?? throw new IOException("Failed to launch " + executable);
         var timeout = TimeSpan.FromMinutes(10);
         using var stall = new CancellationTokenSource(timeout);
@@ -201,7 +196,7 @@ internal sealed class LocalEncoder(IMediaEncoder encoder, int threads)
         var stderr = Drain(process.StandardError, false);
         try
         {
-            if (!process.HasExited) process.PriorityClass = ProcessPriorityClass.Idle;
+            if (!OperatingSystem.IsLinux() && !process.HasExited) process.PriorityClass = ProcessPriorityClass.Idle;
             await process.WaitForExitAsync(stop.Token);
         }
         catch (InvalidOperationException) when (process.HasExited)
