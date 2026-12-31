@@ -9,6 +9,12 @@
       #DvrCompressionPage .worker { padding:1em; margin:1em 0; overflow-wrap:anywhere }
       #DvrCompressionPage .fields { display:grid; gap:1em; grid-template-columns:repeat(auto-fit,minmax(min(17em,100%),1fr)) }
       #DvrCompressionPage .inputContainer { min-width:0 }
+      #DvrCompressionPage .loadSetting { max-width:34em; margin:1.2em 0 }
+      #DvrCompressionPage .loadSetting label { display:flex; justify-content:space-between; gap:.6em; flex-wrap:wrap }
+      #DvrCompressionPage #dcLoad { width:100%; margin:.4em 0 0; height:2em; cursor:pointer; accent-color:#00a4dc }
+      #DvrCompressionPage #dcLevels { display:flex; justify-content:space-between; align-items:center }
+      #DvrCompressionPage #dcLevels button { background:none; border:0; color:inherit; font:inherit; font-size:.9em; padding:.5em .1em; cursor:pointer; opacity:.75 }
+      #DvrCompressionPage #dcLevels button[aria-pressed=true] { opacity:1; text-decoration:underline; text-underline-offset:.3em; text-decoration-color:#00a4dc }
       #DvrCompressionPage [hidden] { display:none!important }
     </style>
     <div class="sectionTitleContainer"><h1 class="sectionTitle">DVR Compression</h1></div>
@@ -33,11 +39,13 @@
           <button is="emby-button" type="button" class="raised" id="dcAdd">Add worker</button>
         </div>
         <p class="fieldDescription">Workers are preferred in list order. Place each key in the dvr-compression data directory with mode 0600. Verify the fingerprint with the worker administrator before pinning, then test again and save.</p>
-        <div class="fields">
-          <div class="inputContainer"><input is="emby-input" id="dcWorkerCpu" label="Maximum worker CPU usage (%)" type="number" name="WorkerCpuLimit" min="0" max="100" required></div>
-          <div class="inputContainer"><input is="emby-input" id="dcWorkerGpu" label="Maximum worker GPU usage (%)" type="number" name="WorkerGpuLimit" min="0" max="100" required></div>
+        <div class="loadSetting">
+          <label for="dcLoad"><span id="dcLoadLabel">Worker busy threshold</span><strong id="dcLoadValue"></strong></label>
+          <input id="dcLoad" type="range" min="0" max="3" step="1" value="3" aria-labelledby="dcLoadLabel" aria-describedby="dcLoadHelp">
+          <div id="dcLevels"></div>
+          <div class="fieldDescription" id="dcLoadHelp"></div>
         </div>
-        <p class="fieldDescription">New SSH encodes wait until both readings are available and at or below these limits. Busy workers stay online. Running encodes continue. Use Test to check current usage. Select CPU only for a worker without GPU monitoring only if it can encode while its GPU is busy.</p>
+        <p class="fieldDescription">Applies to new SSH encodes only. Running jobs continue. Playback and recording still block new jobs.</p>
         <div id="dcWorkers"></div>
       </div>
       <button is="emby-button" class="raised button-submit block" type="submit" disabled>Save</button>

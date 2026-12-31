@@ -66,6 +66,7 @@ CMD ["sh","-ec","mkdir -p /run/sshd; ssh-keygen -A; exec /usr/sbin/sshd -D -e -o
     # Hide the host's real DRM cards. Simulate a busy video encoder with idle compute.
     gpu_probe = """#!/bin/sh
 set -eu
+touch /tmp/load-checked
 test "$1" = --query-gpu=utilization.gpu,utilization.encoder,utilization.decoder
 test "$2" = --format=csv,noheader,nounits
 test -f /tmp/gpu
@@ -223,7 +224,13 @@ def connect_worker(config):
               f"({rate/2**20:.1f} MiB/s); up={result['UploadCipher']}, down={result['DownloadCipher']}")
     if args.worker:
         config.update(Workers=[worker], LocalFallbackHours=24 if playback else 0, WorkerCpuLimit=100, WorkerGpuLimit=99)
-        if not parallel:
+        if playback:
+            # Off must bypass sampling at claim and before encoding even at 100% GPU.
+            config['WorkerLoadCheckEnabled'] = False
+            docker('exec', worker_id, 'rm', '/tmp/load-checked')
+            test = json.loads(api(test_route + '?checkLoad=false', worker))
+            assert test['Reachable'] and not test.get('Load'), test
+        elif not parallel:
             docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 0 > /tmp/gpu')
         if args.worker_case == 'defer':
             docker('exec', '-u', 'encode', worker_id, 'sh', '-ec', 'echo 0 > /tmp/count')
@@ -567,6 +574,7 @@ def stage(config):
             if job['state'] == 'replaced':
                 if playback:
                     assert started and stopped and job['attempts'] == 1, job
+                    docker('exec', worker_id, 'test', '!', '-e', '/tmp/load-checked')
                 final = path[:-3] + '.mkv'
                 assert args.replace and job['output_path'] == final and job['captions'] == 'SRT verified', job
                 execute('test', '-s', final)

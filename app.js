@@ -7,11 +7,57 @@
     const save = form.querySelector("button[type=submit]");
     const inputs = form.querySelectorAll("input[name]");
     const cutoff = page.querySelector("#dcCutoff");
+    const slider = page.querySelector("#dcLoad");
+    const levels = page.querySelector("#dcLevels");
+    const presets = [
+        {name: "Off"}, {name: "Low", cpu: 75, gpu: 75},
+        {name: "Medium", cpu: 50, gpu: 50}, {name: "High", cpu: 10, gpu: 10}
+    ];
+    let choices = presets;
+    const selected = () => choices[slider.valueAsNumber];
     const status = page.querySelector("[role=status]");
     const list = page.querySelector("#dcWorkers");
     const editors = new Map();
     let config, timer, displayedCutoff;
     let serial = 0, generation = 0;
+
+    function showLevel() {
+        const {name, cpu, gpu} = selected();
+        // Jellyfin treats template substitutions in embedded pages as translation keys.
+        const value = cpu == null ? name : cpu === gpu ? name + " · ≤ " + cpu + "%" :
+            name + " · CPU ≤ " + cpu + "%, GPU ≤ " + gpu + "%";
+        slider.setAttribute("aria-valuetext", value);
+        page.querySelector("#dcLoadValue").textContent = value;
+        page.querySelector("#dcLoadHelp").textContent = cpu == null
+            ? "Skip CPU and GPU checks, even when the worker is busy."
+            : "Wait for CPU usage ≤ " + cpu + "% and GPU usage ≤ " + gpu + "%. CPU-only workers skip the GPU check.";
+        for (const [i, tick] of Array.from(levels.children).entries())
+            tick.setAttribute("aria-pressed", String(i === slider.valueAsNumber));
+        for (const panel of editors.keys()) {
+            panel.querySelector('input[id$="CpuOnly"]').disabled = cpu == null;
+            panel.querySelector('[role="status"]').textContent = "";
+        }
+    }
+    slider.addEventListener("input", showLevel);
+
+    function loadLevel(settings) {
+        choices = presets.slice();
+        const cpu = settings.WorkerCpuLimit, gpu = settings.WorkerGpuLimit;
+        let index = choices.findIndex(p => p.cpu === cpu && p.gpu === gpu);
+        // Retain custom limits from older releases when saving unrelated settings.
+        if (index < 0) index = choices.push({name: "Custom", cpu, gpu}) - 1;
+        slider.max = choices.length - 1;
+        slider.value = settings.WorkerLoadCheckEnabled ? index : 0;
+        levels.textContent = "";
+        choices.forEach((preset, i) => {
+            const tick = document.createElement("button");
+            tick.type = "button";
+            tick.textContent = preset.name;
+            tick.addEventListener("click", () => { slider.value = i; showLevel(); });
+            levels.appendChild(tick);
+        });
+        showLevel();
+    }
 
     function button(parent, text, action) {
         const node = document.createElement("button", "emby-button");
@@ -61,6 +107,7 @@
         const cpuOnly = cpuLabel.querySelector("input");
         cpuOnly.id = prefix + "CpuOnly";
         cpuOnly.checked = !!worker.CpuOnly;
+        cpuOnly.disabled = selected().cpu == null;
         actions.appendChild(cpuLabel);
         const message = document.createElement("p");
         message.className = "fieldDescription";
@@ -78,19 +125,22 @@
             pin.hidden = true;
             message.textContent = "Testing…";
             const data = JSON.stringify(read());
+            const level = selected();
+            const checkLoad = level.cpu != null;
             try {
-                const response = await api.ajax({type: "POST", url: api.getUrl("DvrCompression/Workers/Test"),
+                const response = await api.ajax({type: "POST", url: api.getUrl("DvrCompression/Workers/Test", {checkLoad: String(checkLoad)}),
                     dataType: "json", contentType: "application/json", data: data});
-                if (data !== JSON.stringify(read())) return;
+                if (data !== JSON.stringify(read()) || level !== selected()) return;
                 fingerprint = response.Fingerprint;
                 const load = response.Load;
                 let usage = cpuOnly.checked ? "CPU reading unavailable — jobs will wait" :
                     "CPU/GPU readings unavailable — jobs will wait";
-                if (load) {
-                    const ready = load.Cpu <= form.elements.WorkerCpuLimit.valueAsNumber &&
-                        (cpuOnly.checked || (load.Gpu != null && load.Gpu <= form.elements.WorkerGpuLimit.valueAsNumber));
-                    const gpu = cpuOnly.checked ? "GPU check disabled" : `GPU ${load.Gpu}%`;
-                    usage = `CPU ${load.Cpu.toFixed(1)}%, ${gpu} — ${ready ? "idle" : "busy"}`;
+                if (!checkLoad) usage = "Load check off";
+                else if (load) {
+                    const ready = load.Cpu <= level.cpu &&
+                        (cpuOnly.checked || (load.Gpu != null && load.Gpu <= level.gpu));
+                    const gpu = cpuOnly.checked ? "GPU check disabled" : "GPU " + load.Gpu + "%";
+                    usage = "CPU " + load.Cpu.toFixed(1) + "%, " + gpu + " — " + (ready ? "within limit" : "busy");
                 }
                 message.textContent = [response.Reachable ? "Connected" : "Not connected",
                     response.Reachable && usage, response.Version, response.UploadCipher, response.Error, fingerprint].filter(Boolean).join(" · ");
@@ -183,6 +233,7 @@
             displayedCutoff = cutoff.value;
             list.textContent = "";
             editors.clear();
+            loadLevel(config);
             for (const worker of config.Workers || []) addWorker(worker);
             for (const input of inputs) {
                 if (input.type === "checkbox") input.checked = config[input.name];
@@ -217,6 +268,12 @@
             // Preserve the server's full timestamp (including fractional seconds) on unrelated edits.
             const localValue = cutoff.value;
             const updated = Object.assign({}, config);
+            const level = selected();
+            updated.WorkerLoadCheckEnabled = level.cpu != null;
+            if (updated.WorkerLoadCheckEnabled) {
+                updated.WorkerCpuLimit = level.cpu;
+                updated.WorkerGpuLimit = level.gpu;
+            }
             if (localValue !== displayedCutoff) updated.CompressRecordedAfter = new Date(localValue).toISOString();
             await api.updatePluginConfiguration(id, updated);
             config = updated;

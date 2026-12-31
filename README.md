@@ -1,6 +1,6 @@
 # DVR Compression for Jellyfin
 
-Version 0.7.2.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
+Version 0.8.0.0 targets Jellyfin Server 12.4 (.NET 10). **Dry run is the default.**
 Enabling compression writes real HEVC copies and consumes extra disk space.
 **Replace originals now deletes the TS** after verification and successful library import.
 If upgrading from a staging-only version, check that setting before starting the server.
@@ -38,8 +38,7 @@ The server needs write access to the recording directories and its data director
 | Recording Health timeout | 72 h | Maximum age since last write to wait for a decode scan, even for damaged media. No wait if the reports database is absent. |
 | Local fallback | 12 h | Continuous outage required before starting a local job. With no enabled workers, local-only mode starts immediately. |
 | Local threads | 2 | FFmpeg decoder/filter threads and x265 pool size (1–256). Also sets the size of the shared CPU set on Linux with taskset. |
-| Maximum worker CPU usage | 10% | Maximum aggregate CPU utilization on the SSH worker before starting a job. |
-| Maximum worker GPU usage | 10% | Maximum observed GPU utilization on the SSH worker before starting a job. |
+| Worker busy threshold | High | SSH workers only. High requires CPU and GPU ≤10%, Medium ≤50%, Low ≤75%. Off skips both load checks. |
 
 On Linux the plugin starts its local FFmpeg and FFprobe commands with `/usr/bin/nice -n 19`
 before they create threads. This requires GNU `nice` (included in Jellyfin's Docker
@@ -80,17 +79,22 @@ Worker health checks, shutdown and disable still apply during playback.
    enable the worker and save. The admin-only `POST /DvrCompression/Workers/Test` accepts
    one worker object and does not save settings.
 
-**Upgrading to 0.7:** the limits apply to existing workers too. Use **Test** to confirm
+Use the **Worker busy threshold** slider or click a label. A higher setting waits
+for a quieter worker. Existing custom limits appear as **Custom** until replaced.
+**Off** skips load sampling during dispatch, before encoding, on retry and in **Test**.
+Connection and FFmpeg health checks, playback and recording safeguards still apply.
+
+With load checks enabled, use **Test** to confirm
 both readings. The worker needs Linux `/proc/stat`, a POSIX shell with `head`, `cat`
 and `sleep`, and GPU telemetry from `gpu_busy_percent` in DRM sysfs (AMD) or
 `nvidia-smi` in the SSH account's PATH (NVIDIA). NVIDIA readings include GPU,
 encoder and decoder utilization. Unsupported video counters marked `N/A` are ignored;
 the GPU counter is required. A driver that rejects the combined query needs an update.
 
-Missing or invalid readings keep jobs queued indefinitely without triggering local
+When checks are enabled, missing or invalid readings keep jobs queued indefinitely without triggering local
 fallback. For a worker with no GPU or no supported GPU monitoring, select **CPU only
 (ignore GPU activity)** on that worker, test again and save. This option allows work
-even while a GPU is busy. CPU readings are always required. Leave the option off
+even while a GPU is busy. CPU readings are still required in this mode. Leave the option off
 to enforce both limits.
 
 With jobs waiting and slots available, each scheduler tick (15 seconds) checks

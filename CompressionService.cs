@@ -140,6 +140,7 @@ internal sealed class CompressionService(
                     if (_eligible.Count == 0) continue;
                     var ready = await WorkerPolicy.ReadySlots(slots, async worker =>
                     {
+                        if (!settings.WorkerLoadCheckEnabled) return true;
                         var load = await remote.MeasureLoad(worker, stoppingToken);
                         if (settings.CanDispatch(load)) return true;
                         if (scan) logger.LogInformation("Waiting for idle SSH worker {Worker}: {Load}",
@@ -354,7 +355,7 @@ internal sealed class CompressionService(
     // claim and returns the job to discovery without signalling a worker outage.
     private async Task<bool> RecheckLoad(long id, Worker worker, CancellationToken ct)
     {
-        var load = await remote.MeasureLoad(worker, ct);
+        var load = Config is { WorkerLoadCheckEnabled: true } ? await remote.MeasureLoad(worker, ct) : null;
         ct.ThrowIfCancellationRequested();
         if (Config is { Enabled: true } current && current.Workers.Contains(worker) && current.CanDispatch(load))
             return true;

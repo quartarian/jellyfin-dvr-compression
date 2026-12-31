@@ -51,6 +51,7 @@ def exercise(pw, base, directory, shots):
                for n in (1, 2)]
     config = api.get(CONFIG, headers=headers).json()
     assert config['WorkerCpuLimit'] == config['WorkerGpuLimit'] == 10
+    assert config['WorkerLoadCheckEnabled']
     config.update(Enabled=False, Workers=workers, DelayHours=17)
     api.post(CONFIG, headers=headers, data=config)
     db_path = directory / 'data/dvr-compression/jobs.db'
@@ -99,6 +100,7 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
     panels = dashboard.locator('#dcWorkers .worker')
     save = dashboard.locator('button[type=submit]')
     status = dashboard.locator('form + [role=status]')
+    slider = dashboard.get_by_role('slider', name='Worker busy threshold')
 
     def check_dashboard():
         expect(dashboard.locator('tbody tr')).to_have_count(3, timeout=15000)
@@ -108,8 +110,9 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
         expect(save).to_be_enabled()
         expect(panels).to_have_count(2)
         expect(dashboard.locator('#dcDelay')).to_have_value('17')
-        expect(dashboard.locator('#dcWorkerCpu')).to_have_value(str(config['WorkerCpuLimit']))
-        expect(dashboard.locator('#dcWorkerGpu')).to_have_value(str(config['WorkerGpuLimit']))
+        index = {75: 1, 50: 2, 10: 3}[config['WorkerCpuLimit']] if config['WorkerLoadCheckEnabled'] else 0
+        expect(slider).to_have_value(str(index))
+        expect(dashboard.locator('#dcLevels button')).to_have_text(['Off', 'Low', 'Medium', 'High'])
         for i, worker in enumerate(workers):
             panel = panels.nth(i)
             for key, label in LABELS.items():
@@ -126,6 +129,23 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
         assert not errors, errors
 
     check_dashboard()
+    page.route('**/DvrCompression/Workers/Test*', lambda route: route.fulfill(
+        json={'Reachable': True, 'Load': {'Cpu': 45, 'Gpu': 25}}))
+    test_button = panels.first.get_by_role('button', name='Test', exact=True)
+    test_result = panels.first.locator('p[role=status]')
+    slider.press('Home')
+    expect(slider).to_have_attribute('aria-valuetext', 'Off')
+    expect(panels.first.locator('input[id$="CpuOnly"]')).to_be_disabled()
+    with page.expect_request(lambda r: '/DvrCompression/Workers/Test' in r.url) as req:
+        test_button.click()
+    assert 'checkLoad=false' in req.value.url, req.value.url
+    expect(test_result).to_contain_text('Load check off')
+    for level, limit in [('Low', 75), ('Medium', 50), ('High', 10)]:
+        slider.press('ArrowRight')
+        expect(slider).to_have_attribute('aria-valuetext', f'{level} · ≤ {limit}%')
+        test_button.click()
+        expect(test_result).to_contain_text('CPU 45.0%, GPU 25% — ' + ('busy' if limit == 10 else 'within limit'))
+    expect(panels.first.locator('input[id$="CpuOnly"]')).to_be_enabled()
     dashboard.locator('#dcAdd').click()
     expect(panels).to_have_count(3)
     expect(panels.last.locator('input[id$="MaxJobs"]')).to_have_value('1')
@@ -135,18 +155,23 @@ def check_layout(browser, web, layout, password, workers, api, headers, shots):
     workers[1]['CpuOnly'] = not workers[1]['CpuOnly']
     panels.last.get_by_text('CPU only (ignore GPU activity)', exact=True).click()
     panels.last.locator('input[id$="MaxJobs"]').fill(str(workers[1]['MaxJobs']))
-    config.update(WorkerCpuLimit=15, WorkerGpuLimit=5)
-    dashboard.locator('#dcWorkerCpu').fill('15')
-    dashboard.locator('#dcWorkerGpu').fill('5')
+    if layout == 'modern':
+        config.update(WorkerCpuLimit=50, WorkerGpuLimit=50)
+        dashboard.locator('#dcLevels').get_by_text('Medium', exact=True).click()
+    else:
+        config.update(WorkerLoadCheckEnabled=False)
+        dashboard.locator('#dcLevels').get_by_text('Off', exact=True).click()
     save.click()
     expect(status).to_have_text('Settings saved.')
     saved = api.get(CONFIG, headers=headers).json()
     assert saved['Workers'] == workers and saved['DelayHours'] == 17, saved
-    assert saved['WorkerCpuLimit'] == 15 and saved['WorkerGpuLimit'] == 5, saved
+    assert saved['WorkerCpuLimit'] == saved['WorkerGpuLimit'] == 50, saved
+    assert saved['WorkerLoadCheckEnabled'] == config['WorkerLoadCheckEnabled'], saved
     page.reload()
     check_dashboard()
     if shots:
         shots.mkdir(parents=True, exist_ok=True)
+        dashboard.locator('.loadSetting').screenshot(path=shots / ('threshold-' + layout + '.png'))
         panels.first.scroll_into_view_if_needed()
         page.screenshot(path=shots / ('workers-' + layout + '.png'))
     page.close()
